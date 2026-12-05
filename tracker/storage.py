@@ -245,9 +245,10 @@ _DDL = """
 CREATE TABLE IF NOT EXISTS analysis_histories (history_id VARCHAR PRIMARY KEY, name VARCHAR, created_at VARCHAR NOT NULL, active_state_id VARCHAR);
 CREATE TABLE IF NOT EXISTS analysis_branches (branch_id VARCHAR PRIMARY KEY, history_id VARCHAR NOT NULL, name VARCHAR NOT NULL, starts_at_state_id VARCHAR NOT NULL);
 CREATE TABLE IF NOT EXISTS analysis_states (state_id VARCHAR PRIMARY KEY, history_id VARCHAR NOT NULL, branch_id VARCHAR NOT NULL, produced_by_step_id VARCHAR, derived_from_state_id VARCHAR, timestamp VARCHAR NOT NULL);
-CREATE TABLE IF NOT EXISTS agents (agent_id VARCHAR PRIMARY KEY, history_id VARCHAR NOT NULL, agent_type VARCHAR NOT NULL, username VARCHAR);
+CREATE TABLE IF NOT EXISTS agents (agent_id VARCHAR PRIMARY KEY, history_id VARCHAR NOT NULL, agent_type VARCHAR NOT NULL, username VARCHAR, name VARCHAR, model VARCHAR, config VARCHAR);
 CREATE TABLE IF NOT EXISTS runtime_environments (env_id VARCHAR PRIMARY KEY, history_id VARCHAR NOT NULL, tool_version VARCHAR NOT NULL, library_versions VARCHAR NOT NULL, runtime VARCHAR);
 CREATE TABLE IF NOT EXISTS operation_types (type_id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL);
+CREATE TABLE IF NOT EXISTS history_agents (history_id VARCHAR NOT NULL, agent_id VARCHAR NOT NULL, PRIMARY KEY (history_id, agent_id));
 CREATE TABLE IF NOT EXISTS operations (operation_id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL, operation_type_id VARCHAR NOT NULL, step_category_id VARCHAR);
 CREATE TABLE IF NOT EXISTS analysis_steps (step_id VARCHAR PRIMARY KEY, history_id VARCHAR NOT NULL, input_state_id VARCHAR NOT NULL, output_state_id VARCHAR NOT NULL, agent_id VARCHAR NOT NULL, env_id VARCHAR NOT NULL, operation_id VARCHAR NOT NULL, func_name VARCHAR NOT NULL, raw_line VARCHAR, param_fingerprint VARCHAR, timestamp VARCHAR NOT NULL);
 CREATE TABLE IF NOT EXISTS parameter_values (pv_id VARCHAR PRIMARY KEY, step_id VARCHAR NOT NULL, param_id VARCHAR NOT NULL, value_type VARCHAR NOT NULL, value_json VARCHAR NOT NULL);
@@ -420,6 +421,20 @@ class DuckDBSQLiteBackend:
                 _commit(con)
             except Exception:
                 pass
+            # Migration: add name, model and config columns to agents if absent
+            existing = {row[1] for row in con.execute("PRAGMA table_info('agents')").fetchall()}
+            for column in ("name", "model", "config"):
+                if column not in existing:
+                    con.execute(f"ALTER TABLE agents ADD COLUMN {column} VARCHAR")
+                    _commit(con)
+            # Backfill the history->agent links of databases written before the link table
+            # (idempotent). Annotations are not tied to a history cheaply, so they add no links.
+            for source in ("analysis_steps", "agents"):
+                con.execute(
+                    "INSERT OR IGNORE INTO history_agents "
+                    f"SELECT DISTINCT history_id, agent_id FROM {source}"
+                )
+            _commit(con)
         finally:
             con.close()
 
@@ -615,7 +630,7 @@ class DuckDBSQLiteBackend:
                  func_name, raw_line, param_fingerprint) = step_row
 
                 agent_row = con.execute(
-                    "SELECT agent_type, username FROM agents WHERE agent_id = ?",
+                    "SELECT agent_type, username, name, model, config FROM agents WHERE agent_id = ?",
                     _p(orig_agent_id),
                 ).fetchone()
                 env_row = con.execute(
@@ -624,8 +639,10 @@ class DuckDBSQLiteBackend:
                 ).fetchone()
 
                 new_agent_id = str(uuid.uuid4())
-                con.execute("INSERT INTO agents VALUES (?,?,?,?)",
-                            _p(new_agent_id, new_history_id, agent_row[0], agent_row[1]))
+                con.execute("INSERT INTO agents VALUES (?,?,?,?,?,?,?)",
+                            _p(new_agent_id, new_history_id, *agent_row))
+                con.execute("INSERT OR IGNORE INTO history_agents VALUES (?,?)",
+                            _p(new_history_id, new_agent_id))
                 new_env_id = str(uuid.uuid4())
                 con.execute("INSERT INTO runtime_environments VALUES (?,?,?,?,?)",
                             _p(new_env_id, new_history_id, env_row[0], env_row[1], env_row[2]))
@@ -1014,6 +1031,27 @@ class DuckDBSQLiteBackend:
             for r in rows
         ]
 
+    def load_agents(self, history_id: str) -> list[dict]:
+        """Return the agents linked to a history (name, model and config included).
+
+        Databases written before the link table are backfilled when opened."""
+        con = self._connect(read_only=True)
+        try:
+            rows = con.execute(
+                """SELECT agent_id, agent_type, username, name, model, config
+                   FROM agents
+                   WHERE agent_id IN (SELECT agent_id FROM history_agents WHERE history_id = ?)
+                   ORDER BY agent_id""",
+                _p(history_id),
+            ).fetchall()
+        finally:
+            con.close()
+        return [
+            {"agent_id": r[0], "agent_type": r[1], "username": r[2], "name": r[3],
+             "model": r[4], "config": json.loads(r[5] or "{}")}
+            for r in rows
+        ]
+
     def load_state_detail(self, state_id: str) -> dict:
         """
         Return full metadata for a state: step, operation type, agent, environment,
@@ -1026,7 +1064,7 @@ class DuckDBSQLiteBackend:
                        s.param_fingerprint,
                        o.name AS op_name, ot.name AS op_type_name,
                        COALESCE(sc.name, '') AS category_name,
-                       ag.agent_type, ag.username,
+                       ag.agent_id, ag.agent_type, ag.username, ag.name, ag.model, ag.config,
                        e.tool_version, e.library_versions, e.runtime,
                        b.name AS branch_name
                 FROM analysis_states st
@@ -1044,7 +1082,8 @@ class DuckDBSQLiteBackend:
                 return {}
 
             (step_id, func_name, raw_line, timestamp, param_fingerprint,
-             op_name, op_type_name, category_name, agent_type, username,
+             op_name, op_type_name, category_name,
+             agent_id, agent_type, username, agent_name, agent_model, agent_config,
              tool_version, library_versions_json, runtime, branch_name) = row
 
             pvs = con.execute(
@@ -1088,7 +1127,11 @@ class DuckDBSQLiteBackend:
             "raw_line": raw_line,
             "param_fingerprint": param_fingerprint,
             "operation": {"name": op_name, "type": op_type_name, "category": category_name or None},
-            "agent": {"agent_type": agent_type, "username": username},
+            "agent": {
+                "agent_id": agent_id, "agent_type": agent_type, "username": username,
+                "name": agent_name, "model": agent_model,
+                "config": json.loads(agent_config or "{}"),
+            },
             "environment": {
                 "tool_version": tool_version,
                 "library_versions": json.loads(library_versions_json or "{}"),
@@ -1189,7 +1232,7 @@ class DuckDBSQLiteBackend:
                        s.param_fingerprint,
                        o.name AS op_name, ot.name AS op_type_name,
                        COALESCE(sc.name, '') AS category_name,
-                       ag.agent_type, ag.username,
+                       ag.agent_id, ag.agent_type, ag.username, ag.name, ag.model, ag.config,
                        e.tool_version, e.library_versions, e.runtime,
                        b.name AS branch_name
                 FROM analysis_steps s
@@ -1207,7 +1250,8 @@ class DuckDBSQLiteBackend:
                 return {}
 
             (step_id_r, output_state_id, func_name, raw_line, timestamp, param_fingerprint,
-             op_name, op_type_name, category_name, agent_type, username,
+             op_name, op_type_name, category_name,
+             agent_id, agent_type, username, agent_name, agent_model, agent_config,
              tool_version, library_versions_json, runtime, branch_name) = row
 
             pvs = con.execute(
@@ -1251,7 +1295,11 @@ class DuckDBSQLiteBackend:
             "raw_line": raw_line,
             "param_fingerprint": param_fingerprint,
             "operation": {"name": op_name, "type": op_type_name, "category": category_name or None},
-            "agent": {"agent_type": agent_type, "username": username},
+            "agent": {
+                "agent_id": agent_id, "agent_type": agent_type, "username": username,
+                "name": agent_name, "model": agent_model,
+                "config": json.loads(agent_config or "{}"),
+            },
             "environment": {
                 "tool_version": tool_version,
                 "library_versions": json.loads(library_versions_json or "{}"),
@@ -1865,9 +1913,27 @@ class DuckDBSQLiteBackend:
     def _write_agent(self, agent, history_id) -> None:
         con = self._connect()
         try:
-            con.execute("INSERT OR REPLACE INTO agents VALUES (?,?,?,?)",
-                        _p(agent.agent_id, history_id, agent.agent_type.value, getattr(agent, "username", "")))
+            details = (agent.agent_type.value, getattr(agent, "name", None), getattr(agent, "model", None),
+                       json.loads(json.dumps(getattr(agent, "config", None) or {})))
+            # An agent row is global (its id is the primary key) and immutable: earlier steps of
+            # other histories read their model info from it. The link says which histories use it.
+            existing = con.execute(
+                "SELECT agent_type, name, model, config FROM agents WHERE agent_id = ?",
+                _p(agent.agent_id),
+            ).fetchone()
+            if existing is None:
+                con.execute("INSERT INTO agents (agent_id, history_id, agent_type, username, name, model, config) VALUES (?,?,?,?,?,?,?)",
+                            _p(agent.agent_id, history_id, details[0], getattr(agent, "username", ""),
+                               details[1], details[2], json.dumps(details[3])))
+            elif (existing[0], existing[1], existing[2], json.loads(existing[3] or "{}")) != details:
+                raise ValueError(
+                    f"agent {agent.agent_id!r} already exists with different details; an agent's "
+                    "details cannot change, register a new agent instead"
+                )
+            con.execute("INSERT OR IGNORE INTO history_agents VALUES (?,?)", _p(history_id, agent.agent_id))
             _commit(con)
+        except ValueError:
+            raise
         except Exception as e:
             log_storage_error(e, component="_write_agent", agent_id=agent.agent_id)
             raise  # store exception on the Future; callers that call .result() will see it

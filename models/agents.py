@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
@@ -13,13 +13,14 @@ class AgentType(str, Enum):
 
     HUMAN = "human"
     AUTOMATED = "automated"
+    AI = "ai"
 
 
 class Agent(BaseModel):
     """
     Represents the entity (human or system) that performs an AnalysisStep.
 
-    UML attributes: agentId, agentType
+    UML attributes: agentId, agentType (plus name, model and config for AI agents)
     """
 
     agent_id: str = Field(..., description="Unique identifier for the agent.")
@@ -28,6 +29,18 @@ class Agent(BaseModel):
     )
     username: Optional[str] = Field(
         None, description="OS username of the agent, captured at session start."
+    )
+    name: Optional[str] = Field(None, description="Display name of the agent.")
+    model: Optional[str] = Field(
+        None, description="Model identifier for an AI agent (e.g., 'claude-fable-5-2')."
+    )
+    config: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Model configuration (system prompt version, effort, temperature, tools). "
+            "Must be JSON-serialisable and must hold no secrets (API keys, tokens): "
+            "it is stored in the provenance database."
+        ),
     )
 
 

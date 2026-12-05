@@ -32,6 +32,7 @@ Two cases trigger the creation of a new AnalysisBranch:
 from __future__ import annotations
 
 import ast
+import contextlib
 import getpass
 import hashlib
 import inspect
@@ -39,6 +40,7 @@ import json
 import pickle
 import platform
 import sys
+import threading
 import time
 import uuid
 import weakref
@@ -194,6 +196,23 @@ def _jsonable(value: Any, _depth: int = 0) -> Any:
     return getattr(value, "__qualname__", None) or str(value)[:150]
 
 
+class _ActingToken:
+    """One open acting block (see ``RuntimeTracker.begin_acting``)."""
+
+    __slots__ = ("agent",)
+
+    def __init__(self, agent: Agent) -> None:
+        self.agent = agent
+
+
+def _agent_from_row(row: dict) -> Agent:
+    """An Agent from a ``storage.load_agents`` row."""
+    return Agent(
+        agent_id=row["agent_id"], agent_type=AgentType(row["agent_type"]),
+        username=row["username"], name=row["name"], model=row["model"], config=row["config"],
+    )
+
+
 def _uid() -> str:
     return str(uuid.uuid4())
 
@@ -315,6 +334,7 @@ class RuntimeTracker:
             agent_type=AgentType.HUMAN,
             username=_username,
         )
+        self._init_actor_state()
 
         # Artifact identity registries (scoped to this session)
         self._artifact_registry: dict[int, str] = {}
@@ -375,7 +395,9 @@ class RuntimeTracker:
         self._root_state_id: str = root_state_id
         self._current_state_id: str = root_state_id
 
-        # Persist session-level records synchronously so trace_step never races them.
+        # Persist session-level records synchronously so trace_step never races them. The agent
+        # goes first: it is refused when its id belongs to an agent with other details.
+        self.storage._executor.submit(self.storage._write_agent, self._agent, self._history.history_id).result()
         self.storage._executor.submit(self.storage._write_history, self._history).result()
         self.storage._executor.submit(self.storage._write_branch, self._branch).result()
         root_state = AnalysisState(
@@ -384,8 +406,124 @@ class RuntimeTracker:
             branch_id=self._branch.branch_id,
         )
         self.storage._executor.submit(self.storage._write_state, root_state).result()
-        self.storage._executor.submit(self.storage._write_agent, self._agent, self._history.history_id).result()
         self.storage._executor.submit(self.storage._write_env, self._env, self._history.history_id).result()
+
+    # ------------------------------------------------------------------
+    # Agents: who is acting
+    # ------------------------------------------------------------------
+
+    def _init_actor_state(self, stored: Optional[list[dict]] = None) -> None:
+        """Registered agents (by id) and the current actor; the session's human acts by default.
+
+        ``stored`` are the agent rows already in the history (resume): they count as registered.
+        """
+        self._agent_lock = threading.Lock()  # registration (held across the storage write)
+        self._actor_lock = threading.Lock()  # the stack of open acting blocks
+        self._registered_agents: dict[str, Agent] = {
+            row["agent_id"]: _agent_from_row(row) for row in (stored or [])
+        }
+        self._registered_agents[self._agent.agent_id] = self._agent
+        self._actor_stack: list[_ActingToken] = []  # open acting_as blocks, newest last
+
+    @property
+    def current_agent(self) -> Agent:
+        """The agent whose steps, UI steps and annotations are recorded now.
+
+        The session's human outside any ``acting_as`` block. The actor is tracker-wide, not
+        per thread (a UI value set by an agent re-runs cells later on the kernel's own thread).
+        """
+        with self._actor_lock:
+            return self._actor_stack[-1].agent if self._actor_stack else self._agent
+
+    def _resolve_agent(self, agent: Optional[Agent]) -> Agent:
+        """The agent for one recording call: ``agent`` if given, else the current actor."""
+        if agent is None:
+            return self.current_agent
+        registered = self._registered_agents.get(agent.agent_id)
+        if registered is None:
+            raise ValueError(
+                f"agent {agent.agent_id!r} is not registered in this tracker; use register_agent()"
+            )
+        return registered
+
+    def register_agent(
+        self,
+        name: str,
+        agent_type: AgentType = AgentType.AI,
+        model: Optional[str] = None,
+        config: Optional[dict] = None,
+        agent_id: Optional[str] = None,
+    ) -> Agent:
+        """Register an agent in this history and return it.
+
+        Without ``agent_id`` the id is ``<name>-<12 hex of sha256 over type, name, model and the
+        canonical JSON of config>``: the same inputs give the same agent (nothing new is written),
+        a changed model or config gives a new agent, so earlier steps keep the configuration they
+        were made with. An agent's details cannot change: reusing an existing ``agent_id`` with
+        other details raises ``ValueError``.
+
+        ``config`` must be JSON-serialisable (``ValueError`` otherwise) and must hold no secrets
+        (API keys, tokens): it is stored in the provenance database.
+        """
+        agent_type = AgentType(agent_type)  # also accepts "ai"; ValueError for an unknown string
+        config = config or {}
+        try:
+            canonical = json.dumps([agent_type.value, name, model, config],
+                                   sort_keys=True, separators=(",", ":"))
+            config = json.loads(json.dumps(config))  # own copy, as it will read back
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"agent config must be JSON-serialisable: {e}") from e
+        if agent_id is None:
+            agent_id = f"{name}-{hashlib.sha256(canonical.encode()).hexdigest()[:12]}"
+        agent = Agent(agent_id=agent_id, agent_type=agent_type, name=name, model=model, config=config)
+        with self._agent_lock:
+            known = self._registered_agents.get(agent_id)
+            if known is not None:
+                if (known.agent_type, known.name, known.model, known.config) != (
+                    agent.agent_type, agent.name, agent.model, agent.config
+                ):
+                    raise ValueError(f"agent id {agent_id!r} is already registered with other details")
+                return known
+            self.storage._executor.submit(
+                self.storage._write_agent, agent, self._history.history_id
+            ).result()
+            self._registered_agents[agent_id] = agent
+        return agent
+
+    def begin_acting(self, agent: Agent) -> "_ActingToken":
+        """Open an acting block and return its token; close it with ``end_acting(token)``.
+
+        The two halves may run on different threads. The current agent is the newest open block's.
+        """
+        token = _ActingToken(self._resolve_agent(agent))
+        with self._actor_lock:
+            self._actor_stack.append(token)
+        return token
+
+    def end_acting(self, token: "_ActingToken") -> None:
+        """Close the block ``token`` opened, wherever it sits in the stack; ending twice is a no-op."""
+        with self._actor_lock:
+            try:
+                self._actor_stack.remove(token)  # by identity (the token defines no __eq__)
+            except ValueError:
+                pass
+
+    @contextlib.contextmanager
+    def acting_as(self, agent: Agent):
+        """Record everything inside the block (steps, UI steps, annotations) as ``agent``.
+
+        Tracker-wide: it also covers other threads while the block is open. Blocks nest and may
+        overlap across threads; closing one never disturbs another (also on an exception).
+        """
+        token = self.begin_acting(agent)
+        try:
+            yield token.agent
+        finally:
+            self.end_acting(token)
+
+    def agents(self) -> list[Agent]:
+        """The agents registered in this history, from storage."""
+        return [_agent_from_row(row) for row in self.storage.load_agents(self._history.history_id)]
 
     @classmethod
     def resume(
@@ -421,6 +559,7 @@ class RuntimeTracker:
             agent_type=AgentType.HUMAN,
             username=_username,
         )
+        self._init_actor_state(storage.load_agents(history_id))
 
         self._artifact_registry = {}
         self._artifact_state_registry = {}
@@ -523,6 +662,7 @@ class RuntimeTracker:
         root: Any = None,
         named_outputs: bool = False,
         root_name: Optional[str] = None,
+        agent: Optional[Agent] = None,
     ) -> Any:
         """
         Execute ``func(*args, **kwargs)``, capture provenance, and return the
@@ -543,7 +683,11 @@ class RuntimeTracker:
         named_outputs:
             *func* returned ``{name: object}`` (a loop block): every entry is
             an output of the one step.
+        agent:
+            Attribute this step to *agent* instead of the current actor (it must be
+            registered, ``ValueError`` otherwise).
         """
+        actor = self._resolve_agent(agent)
         # ---- 0. Runtime omit check ------------------------------------------
         # The AST rewriter filters omitted calls at compile time, but a stale
         # transformer instance (registered before an omit-list update or a
@@ -720,7 +864,7 @@ class RuntimeTracker:
             step_id=step_id,
             input_state_id=input_state_id,
             output_state_id=output_state_id,
-            agent_id=self._agent.agent_id,
+            agent_id=actor.agent_id,
             env_id=self._env.env_id,
             operation_id=operation.operation_id,
         )

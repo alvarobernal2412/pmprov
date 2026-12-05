@@ -8,8 +8,9 @@ tag(), list_tags(), untag() onto RuntimeTracker.
 from __future__ import annotations
 
 import uuid
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
+from models.agents import Agent
 from models.annotations import AnnotatableType, Annotation, AnnotationTarget, TagAssignment
 
 if TYPE_CHECKING:
@@ -20,6 +21,8 @@ def _annotate(
     self: "RuntimeTracker",
     targets: list[tuple[AnnotatableType, str]],
     text: str,
+    *,
+    agent: Optional[Agent] = None,
 ) -> str:
     """
     Attach one free-text note to one or more Annotatable objects.
@@ -32,12 +35,15 @@ def _annotate(
         the note is shared across all of them.
     text:
         The note's content.
+    agent:
+        Author of the note instead of the current actor (it must be registered,
+        ``ValueError`` otherwise).
 
     Returns
     -------
     The new annotation's annotation_id.
     """
-    annotation = Annotation(annotation_id=str(uuid.uuid4()), text=text, agent_id=self._agent.agent_id)
+    annotation = Annotation(annotation_id=str(uuid.uuid4()), text=text, agent_id=self._resolve_agent(agent).agent_id)
     annotation_targets = [
         AnnotationTarget(annotation_id=annotation.annotation_id, target_type=target_type, target_id=target_id)
         for target_type, target_id in targets

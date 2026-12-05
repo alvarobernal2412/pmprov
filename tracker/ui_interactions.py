@@ -41,7 +41,7 @@ from __future__ import annotations
 import uuid
 from typing import TYPE_CHECKING, Any, Optional
 
-from models import AnalysisState, AnalysisStep
+from models import AnalysisState, AnalysisStep, Agent
 from tracker.logger import log_trace_warning
 from tracker.runtime import _param_fingerprint, _uid
 
@@ -56,6 +56,7 @@ def _trace_ui_step(
     changed: dict[str, Any],
     widget_label: Optional[str] = None,
     df: Optional[Any] = None,
+    agent: Optional[Agent] = None,
 ) -> str:
     """
     Record a UI-widget interaction as a real AnalysisStep + AnalysisState,
@@ -78,11 +79,15 @@ def _trace_ui_step(
         The DataFrame the widget is currently showing, if any. Only used to
         alias the new state's artifact onto its existing ArtifactState (no
         data is read or copied) — omit for widgets with no backing DataFrame.
+    agent:
+        Attribute the interaction to *agent* instead of the current actor (it
+        must be registered, ``ValueError`` otherwise).
 
     Returns
     -------
     The new output_state_id.
     """
+    actor = self._resolve_agent(agent)
     func_name = f"ui:{widget_type}:{widget_label}" if widget_label else f"ui:{widget_type}"
 
     try:
@@ -106,7 +111,7 @@ def _trace_ui_step(
         step_id=step_id,
         input_state_id=input_state_id,
         output_state_id=output_state_id,
-        agent_id=self._agent.agent_id,
+        agent_id=actor.agent_id,
         env_id=self._env.env_id,
         operation_id=operation.operation_id,
     )

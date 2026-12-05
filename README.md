@@ -109,6 +109,32 @@ See [`examples/jupyter/provenance_demo.ipynb`](examples/jupyter/provenance_demo.
 
 ---
 
+## Several agents in one session
+
+A session can have a human and any number of AI agents. Every step, UI step and
+annotation records who made it; for an AI agent also its model and configuration.
+
+```python
+ai = rt.register_agent("claude", model="claude-fable-5-2", config={"effort": "high"})
+with rt.acting_as(ai):
+    ...                      # steps, UI steps and annotations in here are the agent's
+rt.current_agent             # the acting agent; the session's human outside any block
+rt.agents()                  # the agents registered in this history
+```
+
+- The agent id is derived from name, model and configuration: registering the same
+  inputs again returns the same agent, a changed configuration gives a new one, so
+  earlier steps keep the configuration they were made with.
+- The actor is tracker-wide, not per thread: while an `acting_as` block is open, steps
+  from any thread are attributed to that agent.
+- An agent's details cannot change: reusing an existing `agent_id` with a different type, name,
+  model or config raises `ValueError`; register a new agent instead.
+- `acting_as` blocks may overlap across threads. To open a block in one place and close it in
+  another, use `token = rt.begin_acting(agent)` and `rt.end_acting(token)` (ending twice is a no-op).
+- `trace_step`, `trace_ui_step` and `annotate` take `agent=` to override the actor for one call.
+- `config` must be JSON-serialisable and must hold no secrets (API keys, tokens): it is
+  stored in the provenance database.
+
 ## Optional extras
 
 | Extra | What it adds |

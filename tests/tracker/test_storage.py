@@ -1,4 +1,5 @@
 ﻿import pytest
+from tracker import storage as storage_module
 from tracker.storage import DuckDBSQLiteBackend as StorageBackend
 
 @pytest.fixture
@@ -6,18 +7,17 @@ def backend(tmp_path):
     return StorageBackend(db_path=tmp_path / "test.db", artifact_dir=tmp_path / "artifacts")
 
 def _table_names(backend):
+    # Through the backend's own connection: it waits for the writer, which may still hold the file. A second,
+    # direct connection fails then ("file used by another process" on Windows with DuckDB).
+    con = backend._connect(read_only=True)
     try:
-        import duckdb
-        con = duckdb.connect(str(backend.db_path), read_only=True)
-        rows = con.execute("SHOW TABLES").fetchall()
+        if storage_module._BACKEND == "duckdb":
+            rows = con.execute("SHOW TABLES").fetchall()
+        else:
+            rows = con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    finally:
         con.close()
-        return {r[0] for r in rows}
-    except Exception:
-        import sqlite3
-        con = sqlite3.connect(str(backend.db_path))
-        rows = con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        con.close()
-        return {r[0] for r in rows}
+    return {r[0] for r in rows}
 
 def test_schema_creates_required_tables(backend):
     tables = _table_names(backend)

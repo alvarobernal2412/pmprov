@@ -78,3 +78,31 @@ def test_a_stored_row_queued_again_is_replaced(tmp_path):
         assert con.execute("SELECT COUNT(*), MIN(size_bytes), MAX(size_bytes) FROM artifact_states").fetchone() == (60, 2, 2)
     finally:
         con.close()
+
+
+def test_settle_waits_for_every_queued_row(tmp_path):
+    """A flush writes a part of a long backlog and queues the rest behind what came meanwhile: `settle` waits for all of it."""
+    storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    gate = threading.Event()
+    storage._executor.submit(gate.wait)
+    count = storage._FLUSH_ROWS * 3 + 7
+    storage._queue_rows("artifact_states", [(f"as-{i}", "art", "s", "m", "c", "ref", 1) for i in range(count)])
+    gate.set()
+    storage.settle()
+    con = storage._connect()
+    try:
+        assert con.execute("SELECT COUNT(*) FROM artifact_states").fetchone()[0] == count
+    finally:
+        con.close()
+
+
+def test_settle_opens_no_connection_when_nothing_is_queued(tmp_path, monkeypatch):
+    storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    storage.settle()
+    module = storage_module._duckdb if storage_module._BACKEND == "duckdb" else storage_module._sqlite3
+    opened, connect = [], module.connect
+    monkeypatch.setattr(module, "connect", lambda *a, **k: opened.append(1) or connect(*a, **k))
+
+    storage.settle()
+
+    assert opened == []

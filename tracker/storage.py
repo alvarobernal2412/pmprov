@@ -138,6 +138,10 @@ _SESSION_SECONDS = 0.25
 _STOP = object()
 
 
+def _nothing() -> None:
+    """The task `DuckDBSQLiteBackend.settle` waits for. It needs no connection, so the writer opens none for it."""
+
+
 def _run_task(item) -> bool:
     future, function, args, kwargs = item
     if not future.set_running_or_notify_cancel():
@@ -160,6 +164,10 @@ def _writer_main(tasks: "queue.SimpleQueue", backend_ref) -> None:
         backend = backend_ref()
         if backend is None:  # the backend was collected with work still queued; nothing can run it
             item[0].set_exception(RuntimeError("storage backend was closed"))
+            continue
+        if item[1] is _nothing:  # everything queued before it is stored; no connection (about 0.1 s) for that
+            del backend
+            _run_task(item)
             continue
         stop = False
         try:
@@ -376,6 +384,19 @@ class DuckDBSQLiteBackend:
         finally:
             del self._reading[me]
             con.close()
+
+    def settle(self) -> None:
+        """Block until every write queued so far is stored.
+
+        Waits also for the rows that are written in batches: a flush writes a part of them and queues the next
+        flush behind whatever was submitted meanwhile, so waiting for one task of one's own is not enough. Opens
+        no connection. Never call it inside `reading()`: the writer needs the lock the block holds.
+        """
+        while True:
+            self._executor.submit(_nothing).result()
+            with self._pending_lock:
+                if not self._flush_queued:
+                    return
 
     # ------------------------------------------------------------------
     # Writer sessions

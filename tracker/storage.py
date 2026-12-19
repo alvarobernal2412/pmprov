@@ -743,6 +743,13 @@ class DuckDBSQLiteBackend:
         parameter values, deltas, artifact/artifact_state records) is cloned under a
         new history_id.
 
+        Every copied state lists what its original listed, as versions that hold content (a stand-in of an
+        older history is copied as the version it stands for), under one copied artifact per source artifact.
+        A version created before the chain starts (by a step that is not copied) is kept at the clone's root
+        state, the one place with no step: so the root is not empty when other artifacts existed before the
+        chain's first step. Its own readers list them there (``load_state_artifacts``,
+        ``load_output_artifact_state_id`` and ``load_artifact_lifecycle`` find them, with no producing step).
+
         Raises ValueError if step_ids is empty or any step_id is unknown.
         Returns the new history_id.
 
@@ -751,7 +758,8 @@ class DuckDBSQLiteBackend:
         snapshot_policy_for_type can disable snapshotting per function or
         OperationType): if the first step's output does have an artifact, the
         cloned history's first step's output artifact is directly loadable while
-        its input (the fresh root state) has no artifact of its own — consumers
+        its input (the fresh root state) has no artifact of the chain's own steps (it holds only
+        versions made before the chain, see above) — consumers
         must load that first step's output rather than attempt to replay it from
         an empty input. If snapshotting was disabled for the entire source chain,
         the cloned history's first step has no artifact either, and it is not
@@ -779,6 +787,9 @@ class DuckDBSQLiteBackend:
                         _p(new_root_state_id, new_history_id, new_branch_id, "", "", _now()))
 
             prev_new_state_id = new_root_state_id
+            artifact_copies: dict[str, str] = {}
+            version_copies: dict[str, str] = {}
+            state_copies: dict[str, str] = {}
             for step_id in step_ids:
                 step_row = con.execute(
                     """SELECT output_state_id, agent_id, env_id, operation_id,
@@ -839,28 +850,38 @@ class DuckDBSQLiteBackend:
                     con.execute("INSERT INTO deltas VALUES (?,?,?,?,?,?,?,?,?)",
                                 _p(str(uuid.uuid4()), new_step_id, *delta_row))
 
-                # A state may carry its own data file plus aliases to untouched
-                # artifacts (older histories). Aliases resolve through
-                # the source history, so prefer the data-bearing row to keep the
-                # clone independent.
-                art_row = con.execute(
-                    """SELECT a.name, a.artifact_type, ast.mime_type, ast.checksum,
-                              ast.content_ref, ast.size_bytes
-                       FROM artifact_states ast JOIN artifacts a ON a.artifact_id = ast.artifact_id
-                       WHERE ast.analysis_state_id = ?
-                       ORDER BY ast.content_ref LIKE '%.ui_alias.json', ast.content_ref""",
-                    _p(orig_output_state_id),
-                ).fetchone()
-                if art_row:
-                    art_name, art_type, mime_type, checksum, content_ref, size_bytes = art_row
-                    new_artifact_id = str(uuid.uuid4())
-                    con.execute("INSERT INTO artifacts VALUES (?,?,?,?)",
-                                _p(new_artifact_id, new_history_id, art_name, art_type))
-                    con.execute(
-                        "INSERT INTO artifact_states VALUES (?,?,?,?,?,?,?)",
-                        _p(str(uuid.uuid4()), new_artifact_id, new_output_state_id,
-                           mime_type, checksum, content_ref, size_bytes),
-                    )
+                # What the state holds, as versions that hold content: its mapping rows, or (a state recorded
+                # before 0.13) its own rows with each stand-in resolved to the version it stands for.
+                held = con.execute(
+                    "SELECT artifact_id, artifact_state_id FROM state_artifacts WHERE state_id = ?",
+                    _p(orig_output_state_id)).fetchall()
+                if not held:
+                    held = []
+                    for artifact_id, version, mime_type, content_ref in con.execute(
+                            "SELECT artifact_id, artifact_state_id, mime_type, content_ref FROM artifact_states "
+                            "WHERE analysis_state_id = ? ORDER BY artifact_state_id", _p(orig_output_state_id)).fetchall():
+                        held.append((artifact_id, self._real_version_on(con, version, artifact_id, mime_type, content_ref)))
+                state_copies[orig_output_state_id] = new_output_state_id
+                for orig_artifact_id, orig_version in held:
+                    # an artifact and a version are copied once, however many states list them
+                    if orig_artifact_id not in artifact_copies:
+                        artifact_copies[orig_artifact_id] = str(uuid.uuid4())
+                        con.execute(
+                            "INSERT INTO artifacts SELECT ?, ?, name, artifact_type FROM artifacts WHERE artifact_id = ?",
+                            _p(artifact_copies[orig_artifact_id], new_history_id, orig_artifact_id))
+                    if orig_version not in version_copies:
+                        version_copies[orig_version] = str(uuid.uuid4())
+                        # at the state that created it when that is in the chain, else at the clone's root (no step
+                        # there; see the docstring)
+                        owner = con.execute("SELECT analysis_state_id FROM artifact_states WHERE artifact_state_id = ?",
+                                            _p(orig_version)).fetchone()
+                        at = state_copies.get(owner[0] if owner else None, new_root_state_id)
+                        con.execute(
+                            "INSERT INTO artifact_states SELECT ?, ?, ?, mime_type, checksum, content_ref, size_bytes "
+                            "FROM artifact_states WHERE artifact_state_id = ?",
+                            _p(version_copies[orig_version], artifact_copies[orig_artifact_id], at, orig_version))
+                    con.execute("INSERT INTO state_artifacts VALUES (?,?,?)",
+                                _p(new_output_state_id, artifact_copies[orig_artifact_id], version_copies[orig_version]))
 
                 prev_new_state_id = new_output_state_id
 
@@ -1994,18 +2015,7 @@ class DuckDBSQLiteBackend:
                 if row is None:
                     continue
                 artifact_id, artifact_type, mime_type, content_ref = row
-                real, seen = artifact_state_id, {artifact_state_id}
-                while mime_type == alias_mime:
-                    target = self._alias_target(con, real, artifact_id, content_ref)
-                    if not target or target in seen:
-                        break
-                    nxt = con.execute(
-                        "SELECT mime_type, content_ref FROM artifact_states WHERE artifact_state_id = ?",
-                        _p(target)).fetchone()
-                    if nxt is None:
-                        break
-                    real, (mime_type, content_ref) = target, nxt
-                    seen.add(target)
+                real = self._real_version_on(con, artifact_state_id, artifact_id, mime_type, content_ref)
                 refs[artifact_state_id] = {"artifact_id": artifact_id, "artifact_type": artifact_type,
                                            "real_artifact_state_id": real}
         finally:
@@ -2025,6 +2035,22 @@ class DuckDBSQLiteBackend:
         finally:
             con.close()
         return mimes
+
+    def _real_version_on(self, con, artifact_state_id: str, artifact_id: str, mime_type: str, content_ref: str) -> str:
+        """The version that holds the content a stored version stands for: itself, or what its stand-ins lead to."""
+        real, seen = artifact_state_id, {artifact_state_id}
+        while mime_type == self._ALIAS_MIME:
+            target = self._alias_target(con, real, artifact_id, content_ref)
+            if not target or target in seen:
+                break
+            nxt = con.execute(
+                "SELECT mime_type, content_ref FROM artifact_states WHERE artifact_state_id = ?",
+                _p(target)).fetchone()
+            if nxt is None:
+                break
+            real, (mime_type, content_ref) = target, nxt
+            seen.add(target)
+        return real
 
     def _alias_target(self, con, artifact_state_id: str, artifact_id: str, content_ref: str) -> Optional[str]:
         """The artifact state a stand-in's file points at (None when it cannot be read)."""

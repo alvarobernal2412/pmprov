@@ -292,7 +292,10 @@ def _create_independent_history_from_state(self: "RuntimeTracker", state_id: str
     (chain[0]["has_artifact"] is True — the normal case, since snapshotting
     defaults to always-on), the resulting curated history's first step's output
     artifact is directly loadable while its input (the fresh root state) has
-    none. A replay engine must load that first entry's output artifact rather
+    no artifact made by a step of the chain. The root does hold the versions of
+    other artifacts created before the chain's first step (no step there), so
+    its readers (`load_state_artifacts`, `load_output_artifact_state_id`,
+    `load_artifact_lifecycle`) may list them. A replay engine must load that first entry's output artifact rather
     than replay it from an empty input; only later entries are meant to be
     replayed.
     """

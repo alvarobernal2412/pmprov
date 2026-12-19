@@ -271,6 +271,7 @@ CREATE TABLE IF NOT EXISTS pruned_views (view_id VARCHAR PRIMARY KEY, history_id
 CREATE TABLE IF NOT EXISTS annotations (annotation_id VARCHAR PRIMARY KEY, text VARCHAR NOT NULL, agent_id VARCHAR NOT NULL, created_at VARCHAR NOT NULL);
 CREATE TABLE IF NOT EXISTS annotation_targets (annotation_id VARCHAR NOT NULL, target_type VARCHAR NOT NULL, target_id VARCHAR NOT NULL);
 CREATE TABLE IF NOT EXISTS state_bindings (state_id VARCHAR NOT NULL, name VARCHAR NOT NULL, artifact_state_id VARCHAR NOT NULL, PRIMARY KEY (state_id, name));
+CREATE TABLE IF NOT EXISTS state_artifacts (state_id VARCHAR NOT NULL, artifact_id VARCHAR NOT NULL, artifact_state_id VARCHAR NOT NULL, PRIMARY KEY (state_id, artifact_id));
 CREATE TABLE IF NOT EXISTS tags (tag_id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL);
 CREATE TABLE IF NOT EXISTS tag_assignments (assignment_id VARCHAR PRIMARY KEY, tag_id VARCHAR NOT NULL, target_type VARCHAR NOT NULL, target_id VARCHAR NOT NULL, created_at VARCHAR NOT NULL);
 """
@@ -585,7 +586,7 @@ class DuckDBSQLiteBackend:
     # Tables whose rows are queued and written together, in the order they are written, with their column count.
     _BULK_TABLES = (("step_categories", 2), ("operation_types", 2), ("operations", 4), ("analysis_states", 6),
                     ("analysis_steps", 11), ("deltas", 9), ("artifacts", 4), ("artifact_states", 7),
-                    ("state_bindings", 3), ("parameter_values", 5))
+                    ("state_bindings", 3), ("state_artifacts", 3), ("parameter_values", 5))
     # Their rows are new and are stored in the order they were queued (see _insert_new_rows).
     _ORDERED_TABLES = ("analysis_states", "analysis_steps", "deltas")
     # Their rows say the same at every step; one that is stored is not written again (see _written_rows).
@@ -637,7 +638,7 @@ class DuckDBSQLiteBackend:
                 rows = pending.get(table)
                 if not rows:
                     continue
-                unique = list({row[:2] if table == "state_bindings" else row[0]:
+                unique = list({row[:2] if table in ("state_bindings", "state_artifacts") else row[0]:
                                row for row in rows}.values())  # the last row queued for a key wins
                 try:
                     if table in self._ORDERED_TABLES:
@@ -675,6 +676,11 @@ class DuckDBSQLiteBackend:
     def save_state_bindings_async(self, state_id: str, bindings: dict) -> None:
         self._queue_rows("state_bindings", [(state_id, name, artifact_state_id)
                                             for name, artifact_state_id in bindings.items()])
+
+    def save_state_artifacts_async(self, state_id: str, mapping: dict) -> None:
+        """Queue the version of each artifact (artifact id -> artifact state id) that *state_id* holds."""
+        self._queue_rows("state_artifacts", [(state_id, artifact_id, artifact_state_id)
+                                             for artifact_id, artifact_state_id in mapping.items()])
 
     def save_delta_async(self, delta: dict, step_id: str) -> None:
         self._queue_rows("deltas", [(
@@ -1094,28 +1100,33 @@ class DuckDBSQLiteBackend:
         with self.reading():
             con = self._connect(read_only=True)
             try:
-                row = con.execute(
-                    "SELECT artifact_id FROM artifact_states WHERE artifact_state_id = ?", _p(written),
-                ).fetchone()
-                if row is not None and row[0] == artifact_id:
-                    return written
-                found = con.execute(
-                    """
-                    SELECT x.artifact_state_id
-                    FROM artifact_states me
-                    JOIN analysis_states ms ON ms.state_id = me.analysis_state_id
-                    JOIN artifact_states x ON x.artifact_id = me.artifact_id
-                    JOIN analysis_states xs ON xs.state_id = x.analysis_state_id
-                    WHERE me.artifact_state_id = ?
-                      AND x.mime_type != 'application/x-pmprov-ui-alias+json'
-                      AND xs.timestamp <= ms.timestamp
-                    ORDER BY xs.timestamp DESC
-                    LIMIT 1
-                    """,
-                    _p(artifact_state_id),
-                ).fetchone()
+                return self._single_alias_target_on(con, artifact_state_id, artifact_id, written)
             finally:
                 con.close()
+
+    @staticmethod
+    def _single_alias_target_on(con, artifact_state_id: str, artifact_id: str, written: str) -> str:
+        """_single_alias_target on a connection the caller holds."""
+        row = con.execute(
+            "SELECT artifact_id FROM artifact_states WHERE artifact_state_id = ?", _p(written),
+        ).fetchone()
+        if row is not None and row[0] == artifact_id:
+            return written
+        found = con.execute(
+            """
+            SELECT x.artifact_state_id
+            FROM artifact_states me
+            JOIN analysis_states ms ON ms.state_id = me.analysis_state_id
+            JOIN artifact_states x ON x.artifact_id = me.artifact_id
+            JOIN analysis_states xs ON xs.state_id = x.analysis_state_id
+            WHERE me.artifact_state_id = ?
+              AND x.mime_type != 'application/x-pmprov-ui-alias+json'
+              AND xs.timestamp <= ms.timestamp
+            ORDER BY xs.timestamp DESC
+            LIMIT 1
+            """,
+            _p(artifact_state_id),
+        ).fetchone()
         return found[0] if found else written
 
     def load_artifact_by_path(self, path: str) -> Any:
@@ -1919,6 +1930,68 @@ class DuckDBSQLiteBackend:
         finally:
             con.close()
         return {name: artifact_state_id for name, artifact_state_id in rows}
+
+    def load_state_artifact_map(self, state_id: str) -> dict[str, str]:
+        """Artifact id -> artifact_state_id that *state_id* holds ({} if it has no mapping rows)."""
+        con = self._connect(read_only=True)
+        try:
+            rows = con.execute(
+                "SELECT artifact_id, artifact_state_id FROM state_artifacts WHERE state_id = ?",
+                _p(state_id),
+            ).fetchall()
+        finally:
+            con.close()
+        return {artifact_id: artifact_state_id for artifact_id, artifact_state_id in rows}
+
+    def load_artifact_refs(self, artifact_state_ids: list[str]) -> dict[str, dict]:
+        """For each stored id: its artifact, the artifact's type and the version that holds the content.
+
+        {id: {"artifact_id", "artifact_type", "real_artifact_state_id"}}. The real version is the id itself
+        when it holds content, and the version a stand-in stands for (resolved as load_artifact does, without
+        loading data) when it is one. Ids that are not stored are left out. One connection for the whole call.
+        """
+        alias_mime = "application/x-pmprov-ui-alias+json"
+        refs: dict[str, dict] = {}
+        con = self._connect(read_only=True)
+        try:
+            for artifact_state_id in artifact_state_ids:
+                row = con.execute(
+                    "SELECT s.artifact_id, a.artifact_type, s.mime_type, s.content_ref "
+                    "FROM artifact_states s JOIN artifacts a ON a.artifact_id = s.artifact_id "
+                    "WHERE s.artifact_state_id = ?", _p(artifact_state_id)).fetchone()
+                if row is None:
+                    continue
+                artifact_id, artifact_type, mime_type, content_ref = row
+                real, seen = artifact_state_id, {artifact_state_id}
+                while mime_type == alias_mime:
+                    target = self._alias_target(con, real, artifact_id, content_ref)
+                    if not target or target in seen:
+                        break
+                    nxt = con.execute(
+                        "SELECT mime_type, content_ref FROM artifact_states WHERE artifact_state_id = ?",
+                        _p(target)).fetchone()
+                    if nxt is None:
+                        break
+                    real, (mime_type, content_ref) = target, nxt
+                    seen.add(target)
+                refs[artifact_state_id] = {"artifact_id": artifact_id, "artifact_type": artifact_type,
+                                           "real_artifact_state_id": real}
+        finally:
+            con.close()
+        return refs
+
+    def _alias_target(self, con, artifact_state_id: str, artifact_id: str, content_ref: str) -> Optional[str]:
+        """The artifact state a stand-in's file points at (None when it cannot be read)."""
+        try:
+            with open(content_ref, "r", encoding="utf-8") as f:
+                alias_data = json.load(f)
+            if "links" in alias_data:
+                return alias_data["links"].get(artifact_id)
+            return self._single_alias_target_on(con, artifact_state_id, artifact_id,
+                                                alias_data["parent_artifact_state_id"])
+        except Exception as e:
+            log_storage_error(e, component="load_artifact_refs", artifact_state_id=artifact_state_id)
+            return None
 
     def load_pipeline_by_name(self, name: str) -> Optional[str]:
         """Return the pipeline_id for the first pipeline with the given name, or None."""

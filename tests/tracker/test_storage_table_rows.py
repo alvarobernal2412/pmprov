@@ -1,0 +1,80 @@
+"""
+On DuckDB a batch of queued rows is written as one table.
+
+A step queues one row for every artifact it left untouched, so a long session queues thousands of rows per action.
+Bound values cost DuckDB about 0.2 ms a row; the same rows handed over as a table cost a few milliseconds. What is
+stored must not depend on the way it was written.
+"""
+import threading
+
+import pytest
+
+import tracker.storage as storage_module
+from tracker.storage import DuckDBSQLiteBackend
+
+duckdb_only = pytest.mark.skipif(storage_module._BACKEND != "duckdb", reason="the table path is DuckDB's")
+
+ROWS = {
+    "artifacts": lambda i: (f"art-{i}", "h", f"name {i}" if i % 3 else "", "dataframe"),
+    "artifact_states": lambda i: (f"as-{i}", f"art-{i % 5}", f"s-{i % 9}", "application/x-pmprov-ui-alias+json",
+                                  "sha256:" + "a" * 64, rf"C:\some where\artifacts\s-{i % 9}.links.ui_alias.json", 2**31 - 1 - i),
+    "state_bindings": lambda i: (f"s-{i}", f"name_{i}", f"as-{i}"),
+    "parameter_values": lambda i: (f"pv-{i}", f"step-{i % 4}", "f:x", "scalar", '{"value": "ü \\" \' , \\n"}'),
+}
+
+
+def _stored(tmp_path, name, table_rows: int) -> dict:
+    original = DuckDBSQLiteBackend._TABLE_ROWS
+    DuckDBSQLiteBackend._TABLE_ROWS = table_rows
+    try:
+        storage = DuckDBSQLiteBackend(db_path=tmp_path / f"{name}.db", artifact_dir=tmp_path / name)
+        gate = threading.Event()
+        storage._executor.submit(gate.wait)
+        for table, row in ROWS.items():
+            storage._queue_rows(table, [row(i) for i in range(150)])
+        gate.set()
+        storage._executor.submit(lambda: None).result()
+        con = storage._connect()
+        try:
+            return {table: sorted(con.execute(f"SELECT * FROM {table}").fetchall()) for table in ROWS}
+        finally:
+            con.close()
+    finally:
+        DuckDBSQLiteBackend._TABLE_ROWS = original
+
+
+@duckdb_only
+def test_rows_written_as_a_table_are_the_rows_written_one_by_one(tmp_path):
+    as_table, bound = _stored(tmp_path, "table", 1), _stored(tmp_path, "bound", 10**9)
+
+    assert as_table == bound
+    assert [len(rows) for rows in as_table.values()] == [150] * 4
+
+
+@duckdb_only
+def test_a_batch_is_written_with_one_statement(tmp_path, monkeypatch):
+    calls = []
+    table = DuckDBSQLiteBackend._insert_table
+    monkeypatch.setattr(DuckDBSQLiteBackend, "_insert_table",
+                        staticmethod(lambda con, name, width, rows: calls.append((name, len(rows))) or table(con, name, width, rows)))
+    storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    gate = threading.Event()
+    storage._executor.submit(gate.wait)
+    storage._queue_rows("artifact_states", [ROWS["artifact_states"](i) for i in range(300)])
+    gate.set()
+    storage._executor.submit(lambda: None).result()
+
+    assert calls == [("artifact_states", 300)]
+
+
+@duckdb_only
+def test_a_stored_row_queued_again_is_replaced(tmp_path):
+    storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    for size in (1, 2):
+        storage._queue_rows("artifact_states", [(f"as-{i}", "art", "s", "m", "c", "ref", size) for i in range(60)])
+        storage._executor.submit(lambda: None).result()
+    con = storage._connect()
+    try:
+        assert con.execute("SELECT COUNT(*), MIN(size_bytes), MAX(size_bytes) FROM artifact_states").fetchone() == (60, 2, 2)
+    finally:
+        con.close()

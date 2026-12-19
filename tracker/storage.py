@@ -418,6 +418,8 @@ class DuckDBSQLiteBackend:
         """
         if not rows:
             return
+        if DuckDBSQLiteBackend._insert_table(con, table, width, rows):
+            return
         per_statement = max(1, 900 // width)
         marks = "(" + ",".join("?" * width) + ")"
         first_error: Exception | None = None
@@ -439,6 +441,33 @@ class DuckDBSQLiteBackend:
                     first_error = first_error or e
         if first_error is not None:
             raise first_error
+
+    # From this many rows on, DuckDB gets them as one table (see _insert_table).
+    _TABLE_ROWS = 32
+
+    @staticmethod
+    def _insert_table(con, table: str, width: int, rows: list) -> bool:
+        """DuckDB: INSERT OR REPLACE *rows* as one registered table. False when they were not written this way.
+
+        A statement of bound values costs DuckDB about 0.2 ms a row; rows handed over as a table cost a few
+        milliseconds whatever their number. A step queues a row for every artifact it left untouched, so the
+        writer spends most of its time here. The rows written are the same. The statement is all or nothing:
+        when it fails (or the rows do not make a table) nothing was written, and the caller writes them with
+        bound values as before.
+        """
+        if _BACKEND != "duckdb" or len(rows) < DuckDBSQLiteBackend._TABLE_ROWS:
+            return False
+        try:
+            import pandas as pd
+            frame = pd.DataFrame([list(row) for row in rows], columns=[f"c{i}" for i in range(width)], dtype=object)
+            con.register("pmprov_queued_rows", frame)
+            try:
+                con.execute(f"INSERT OR REPLACE INTO {table} SELECT * FROM pmprov_queued_rows")
+            finally:
+                con.unregister("pmprov_queued_rows")
+            return True
+        except Exception:
+            return False
 
     def _init_schema(self) -> None:
         con = self._connect()
@@ -520,8 +549,9 @@ class DuckDBSQLiteBackend:
         self._executor.submit(self._flush_rows)
 
     # A flush writes at most this many rows per table, so one task stays short enough for a read waiting for
-    # the connection to get its turn; what is left is written by the next flush.
-    _FLUSH_ROWS = 400
+    # the connection to get its turn; what is left is written by the next flush. As one table (see
+    # _insert_table) 4000 rows take DuckDB about 50 ms; smaller batches cost about 15 ms each whatever their size.
+    _FLUSH_ROWS = 4000
 
     def _flush_rows(self) -> None:
         with self._pending_lock:

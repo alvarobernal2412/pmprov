@@ -18,6 +18,7 @@ import time
 import uuid
 import threading
 import weakref
+from contextlib import contextmanager
 from concurrent.futures import Future
 from datetime import datetime, timezone
 from pathlib import Path
@@ -307,6 +308,8 @@ class DuckDBSQLiteBackend:
         # The writer's open connection while it runs a batch of tasks (see _begin_session).
         self._session_con = None
         self._session_thread: int | None = None
+        # The connection a thread's reads share while it is inside `reading()`, by thread id.
+        self._reading: dict[int, Any] = {}
         # Rows waiting to be written together, per table (see _queue_rows).
         self._pending_rows: dict[str, list] = {}
         self._pending_lock = threading.Lock()
@@ -330,6 +333,9 @@ class DuckDBSQLiteBackend:
         del read_only
         if self._session_con is not None and threading.get_ident() == self._session_thread:
             return _SessionConnection(self._session_con)  # a write task: share the writer's connection
+        shared = self._reading.get(threading.get_ident())
+        if shared is not None:
+            return _SessionConnection(shared)  # inside reading(): share the block's connection
         if _BACKEND == "duckdb":
             _acquire_connect_lock()
             try:
@@ -343,6 +349,33 @@ class DuckDBSQLiteBackend:
                 raise
             return _LockedConnection(con, _connect_lock)
         return _sqlite3.connect(str(self.db_path))
+
+    @contextmanager
+    def reading(self):
+        """One connection for every read the calling thread makes inside the block.
+
+        Each read otherwise opens (and closes) a connection of its own, about 0.1 s on DuckDB, so a caller that
+        reads many small things in a row (one read per state of a history) pays that every time:
+
+            with storage.reading():
+                details = [storage.load_state_detail(s) for s in states]
+
+        For reads only, and for a short burst. On DuckDB the block holds the process-wide connection lock, so the
+        writer thread and every other thread's reads wait until it ends. Never wait for a write inside it (an
+        annotation, a tag, `_executor.submit(...).result()`): the writer needs the lock the block holds, and both
+        would wait forever. A block inside a block, or inside a write task, is the outer one.
+        """
+        me = threading.get_ident()
+        if me in self._reading or (self._session_con is not None and me == self._session_thread):
+            yield
+            return
+        con = self._connect()
+        self._reading[me] = con
+        try:
+            yield
+        finally:
+            del self._reading[me]
+            con.close()
 
     # ------------------------------------------------------------------
     # Writer sessions

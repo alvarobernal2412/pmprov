@@ -1356,46 +1356,53 @@ class RuntimeTracker:
         Every AnalysisState is meant to be a complete snapshot of the current
         artifact set, not just whatever this one step happened to touch. For
         every artifact this step did NOT modify, link it forward to
-        output_state_id via a cheap alias row (a tiny pointer file, same
-        mechanism as UI-interaction states) instead of re-serializing it --
+        output_state_id via a cheap alias row instead of re-serializing it --
         a histogram/data_explorer render, or any step that isn't a data
         transform, should never trigger a duplicate Parquet write of
         artifacts it never touched.
 
-        Known cost trade-off: this writes one small alias row per untouched
-        artifact per step, so a session that accumulates many distinct
-        snapshot-worthy artifacts (most pandas calls return a new object, so
-        this grows with the number of DISTINCT tracked DataFrames/figures,
-        not the number of steps) will see that cost grow accordingly. Still
-        far cheaper than re-persisting full Parquet content, but not O(1).
+        One step writes ONE link file, {artifact_id: artifact_state_id}, for
+        all of them, and every alias row of the step points at that file
+        (storage.load_artifact looks the artifact's id up in it). Each link
+        targets the artifact state that holds the content (the artifact's
+        own last row), not the previous step's link, so reading a link is one
+        hop however many steps passed.
+
+        Known cost trade-off: still one alias ROW per untouched artifact per
+        step (queued, written in bulk by the writer thread), so the database
+        grows with steps x distinct artifacts. The file work is constant per
+        step.
         """
-        for artifact_id, latest_state_id in list(self._artifact_id_to_latest_state.items()):
-            if artifact_id == touched_artifact_id or (
-                isinstance(touched_artifact_id, (set, frozenset)) and artifact_id in touched_artifact_id
-            ):
-                continue
-            try:
-                alias_path = self.storage.save_artifact(
-                    output_state_id, None, kind="artifact_alias",
-                    parent_artifact_state_id=latest_state_id,
-                )
-                if not alias_path:
-                    continue
-                checksum_hex, size_bytes = _checksum_and_size(alias_path)
+        if isinstance(touched_artifact_id, (set, frozenset)):
+            touched = touched_artifact_id
+        else:
+            touched = {touched_artifact_id}
+        links = {
+            artifact_id: latest_state_id
+            for artifact_id, latest_state_id in self._artifact_id_to_latest_state.items()
+            if artifact_id not in touched
+        }
+        if not links:
+            return
+        try:
+            links_path = self.storage.save_artifact(output_state_id, links, kind="artifact_links")
+            if not links_path:
+                return
+            checksum_hex, size_bytes = _checksum_and_size(links_path)
+            for artifact_id in links:
                 alias_state = ArtifactState(
                     artifact_state_id=_uid(),
                     artifact_id=artifact_id,
                     analysis_state_id=output_state_id,
                     mime_type="application/x-pmprov-ui-alias+json",
                     checksum=f"sha256:{checksum_hex}",
-                    content_ref=alias_path,
+                    content_ref=links_path,
                     size_bytes=size_bytes,
                 )
                 self.storage.save_artifact_records_async(None, alias_state, self._history.history_id)
-                self._artifact_id_to_latest_state[artifact_id] = alias_state.artifact_state_id
-            except Exception as e:
-                log_trace_warning("untouched-artifact link failed",
-                                  step="link_untouched_artifacts", artifact_id=artifact_id, error=e)
+        except Exception as e:
+            log_trace_warning("untouched-artifact link failed",
+                              step="link_untouched_artifacts", output_state_id=output_state_id, error=e)
 
     def _make_param_value(self, param_id: str, step_id: str, value: Any):
         """Map a runtime Python value to the appropriate ParameterValue subclass."""

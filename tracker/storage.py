@@ -732,7 +732,26 @@ class DuckDBSQLiteBackend:
             # step's own artifact, "artifact_alias" for every OTHER artifact
             # that step didn't touch (see _link_untouched_artifacts).
             return self._save_ui_state_alias(node_id, parent_artifact_state_id=parent_artifact_state_id)
+        if kind == "artifact_links":
+            return self._save_artifact_links(node_id, obj)
         return self._save_dataframe(node_id, obj)
+
+    def _save_artifact_links(self, node_id: str, links: dict) -> Optional[str]:
+        """Write ``<node_id>.links.ui_alias.json`` = {"links": {artifact_id: artifact_state_id}}. No data copy.
+
+        One file for every artifact a step did not touch (see _link_untouched_artifacts in runtime.py): each is
+        linked to the artifact state that holds its content. load_artifact finds the target under the artifact's
+        id. The name ends in ``.ui_alias.json`` as every alias file does, and differs from the step's own
+        ``<node_id>.ui_alias.json`` (a UI-interaction step's alias), which it must not overwrite.
+        """
+        try:
+            path = self.artifact_dir / f"{node_id}.links.ui_alias.json"
+            with open(str(path), "w", encoding="utf-8") as f:
+                json.dump({"links": dict(links)}, f)
+            return str(path)
+        except Exception as e:
+            log_storage_error(e, component="_save_artifact_links", node_id=node_id)
+            return None
 
     def _save_ui_state_alias(self, node_id: str, *, parent_artifact_state_id: str) -> Optional[str]:
         """Write ``<node_id>.ui_alias.json`` = {parent_artifact_state_id}. No data copy.
@@ -830,7 +849,7 @@ class DuckDBSQLiteBackend:
         con = self._connect(read_only=True)
         try:
             row = con.execute(
-                "SELECT mime_type, content_ref FROM artifact_states WHERE artifact_state_id = ?",
+                "SELECT mime_type, content_ref, artifact_id FROM artifact_states WHERE artifact_state_id = ?",
                 _p(artifact_state_id),
             ).fetchone()
         finally:
@@ -839,7 +858,7 @@ class DuckDBSQLiteBackend:
         if not row or not row[1]:
             return None
 
-        mime_type, content_ref = row
+        mime_type, content_ref, artifact_id = row
 
         if mime_type == "application/vnd.apache.parquet":
             try:
@@ -891,7 +910,13 @@ class DuckDBSQLiteBackend:
             try:
                 with open(content_ref, "r", encoding="utf-8") as f:
                     alias_data = json.load(f)
-                return self.load_artifact(alias_data["parent_artifact_state_id"])
+                if "links" in alias_data:  # one file for all the artifacts a step left untouched
+                    target = alias_data["links"].get(artifact_id)
+                else:  # one target: a UI-interaction step's alias, or a link file written before 0.12
+                    target = alias_data["parent_artifact_state_id"]
+                if not target or target == artifact_state_id:
+                    return None
+                return self.load_artifact(target)
             except Exception as e:
                 log_storage_error(e, component="load_artifact", artifact_state_id=artifact_state_id)
                 return None

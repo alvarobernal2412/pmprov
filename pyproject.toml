@@ -1,6 +1,6 @@
 [project]
 name = "pmprov"
-version = "0.12.1"
+version = "0.12.2"
 description = "Analytic provenance tracking middleware for exploratory process mining."
 readme = "README.md"
 requires-python = ">=3.13"

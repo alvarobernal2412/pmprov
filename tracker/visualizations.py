@@ -219,6 +219,16 @@ _BRANCH_PALETTE = [
 ]
 
 
+def _artifact_by_state(storage, history_id: str) -> dict:
+    """State id -> (mime type, size) of the artifact the state's own step created (never a stand-in)."""
+    con = storage._connect(read_only=True)
+    try:
+        own = storage._own_versions(con, history_id=history_id)
+    finally:
+        con.close()
+    return {state_id: (row[2], row[3]) for state_id, row in own.items()}
+
+
 def build_plotly_graph(storage: Any, history_id: str) -> Any:
     """Build the interactive provenance-tree figure for `history_id`.
 
@@ -256,20 +266,7 @@ def build_plotly_graph(storage: Any, history_id: str) -> Any:
         if s["produced_by_step_id"]
     }
 
-    artifact_by_state: dict = {}
-    if states:
-        con = storage._connect(read_only=True)
-        try:
-            rows = con.execute(
-                "SELECT ast.analysis_state_id, ast.mime_type, ast.size_bytes"
-                " FROM artifact_states ast JOIN analysis_states s"
-                " ON s.state_id = ast.analysis_state_id WHERE s.history_id = ?",
-                [history_id],
-            ).fetchall()
-        finally:
-            con.close()
-        for state_id, mime, size in rows:
-            artifact_by_state[state_id] = (mime, size)
+    artifact_by_state = _artifact_by_state(storage, history_id) if states else {}
 
     branch_names = sorted(set(branch_by_state.values()))
     color_by_branch = {

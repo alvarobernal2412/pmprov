@@ -1160,6 +1160,45 @@ class DuckDBSQLiteBackend:
         except Exception:
             return None
 
+    _ALIAS_MIME = "application/x-pmprov-ui-alias+json"
+
+    @staticmethod
+    def _scope(state_id: Optional[str], history_id: Optional[str], column: str) -> tuple[str, list]:
+        """WHERE fragment and parameters selecting one state or every state of a history."""
+        if state_id is not None:
+            return f"{column} = ?", [state_id]
+        return f"{column} IN (SELECT state_id FROM analysis_states WHERE history_id = ?)", [history_id]
+
+    def _state_artifact_rows(self, con, *, state_id: Optional[str] = None,
+                             history_id: Optional[str] = None) -> list[tuple[str, str, str]]:
+        """(state_id, artifact_id, artifact_state_id) of what a state holds: the single place that decides
+        between the two sources. A state with mapping rows is read from them, any other from its own
+        artifact rows. Give one state_id or a history_id (every state of it); one query per source."""
+        mapped_where, params = self._scope(state_id, history_id, "state_id")
+        mapped = con.execute(
+            f"SELECT state_id, artifact_id, artifact_state_id FROM state_artifacts WHERE {mapped_where}",
+            _p(*params)).fetchall()
+        has_map = {r[0] for r in mapped}
+        where, params = self._scope(state_id, history_id, "analysis_state_id")
+        own = con.execute(
+            f"SELECT analysis_state_id, artifact_id, artifact_state_id FROM artifact_states WHERE {where}",
+            _p(*params)).fetchall()
+        return mapped + [r for r in own if r[0] not in has_map]
+
+    def _own_versions(self, con, *, state_id: Optional[str] = None,
+                      history_id: Optional[str] = None) -> dict[str, tuple]:
+        """state_id -> (artifact_state_id, artifact_id, mime_type, size_bytes) of the version the state's own
+        step created (never a stand-in): the single place that defines it. With several, the lowest id."""
+        where, params = self._scope(state_id, history_id, "analysis_state_id")
+        rows = con.execute(
+            f"SELECT analysis_state_id, artifact_state_id, artifact_id, mime_type, size_bytes "
+            f"FROM artifact_states WHERE {where} AND mime_type != '{self._ALIAS_MIME}' "
+            f"ORDER BY artifact_state_id", _p(*params)).fetchall()
+        result: dict[str, tuple] = {}
+        for row in rows:
+            result.setdefault(row[0], row[1:])
+        return result
+
     def load_output_artifact_state_id(self, output_state_id: str) -> Optional[str]:
         """Return the artifact_state_id this state's own step actually
         produced (materialized new content here), or None.
@@ -1173,15 +1212,7 @@ class DuckDBSQLiteBackend:
         """
         con = self._connect(read_only=True)
         try:
-            row = con.execute(
-                """
-                SELECT artifact_state_id FROM artifact_states
-                WHERE analysis_state_id = ?
-                  AND mime_type != 'application/x-pmprov-ui-alias+json'
-                LIMIT 1
-                """,
-                _p(output_state_id),
-            ).fetchone()
+            row = self._own_versions(con, state_id=output_state_id).get(output_state_id)
             return row[0] if row else None
         finally:
             con.close()
@@ -1232,17 +1263,12 @@ class DuckDBSQLiteBackend:
                 ORDER BY s.timestamp
             """, _p(history_id)).fetchall()
 
-            art_rows = con.execute("""
-                SELECT ast.analysis_state_id, ast.artifact_state_id
-                FROM artifact_states ast
-                JOIN analysis_states s ON s.state_id = ast.analysis_state_id
-                WHERE s.history_id = ?
-            """, _p(history_id)).fetchall()
+            art_rows = self._state_artifact_rows(con, history_id=history_id)
         finally:
             con.close()
 
         art_map: dict[str, list[str]] = {}
-        for state_id, ast_id in art_rows:
+        for state_id, _artifact_id, ast_id in art_rows:
             art_map.setdefault(state_id, []).append(ast_id)
 
         return [
@@ -1820,26 +1846,41 @@ class DuckDBSQLiteBackend:
         """
         con = self._connect(read_only=True)
         try:
-            art_row = con.execute(
-                "SELECT artifact_id FROM artifact_states WHERE analysis_state_id = ?",
-                _p(state_id),
-            ).fetchone()
-            if art_row is None:
+            own = self._own_versions(con, state_id=state_id).get(state_id)
+            if own is None:
                 return []
-            artifact_id = art_row[0]
+            artifact_id = own[1]
 
-            rows = con.execute("""
+            select = """
                 SELECT ast.analysis_state_id, st.timestamp, s.func_name, s.raw_line,
                        ast.content_ref, ast.size_bytes, ast.checksum,
                        d.modification_type, d.rows_delta,
                        d.columns_added, d.columns_removed
-                FROM artifact_states ast
-                JOIN analysis_states st ON st.state_id = ast.analysis_state_id
+            """
+            joins = """
                 LEFT JOIN analysis_steps s ON s.output_state_id = ast.analysis_state_id
                 LEFT JOIN deltas d ON d.step_id = s.step_id
-                WHERE ast.artifact_id = ?
-                ORDER BY st.timestamp
-            """, _p(artifact_id)).fetchall()
+            """
+            mapped = con.execute(
+                "SELECT 1 FROM state_artifacts WHERE artifact_id = ? LIMIT 1", _p(artifact_id)).fetchone()
+            if mapped:
+                # Each version once, at the earliest state that lists it.
+                rows = con.execute(select + """
+                    FROM (SELECT m.artifact_state_id, MIN(ms.timestamp) AS first_seen
+                          FROM state_artifacts m JOIN analysis_states ms ON ms.state_id = m.state_id
+                          WHERE m.artifact_id = ?
+                          GROUP BY m.artifact_state_id) v
+                    JOIN artifact_states ast ON ast.artifact_state_id = v.artifact_state_id
+                    JOIN analysis_states st ON st.state_id = ast.analysis_state_id
+                """ + joins + " ORDER BY v.first_seen", _p(artifact_id)).fetchall()
+            else:
+                rows = con.execute(select + """
+                    FROM artifact_states ast
+                    JOIN analysis_states st ON st.state_id = ast.analysis_state_id
+                """ + joins + """
+                    WHERE ast.artifact_id = ?
+                    ORDER BY st.timestamp
+                """, _p(artifact_id)).fetchall()
         finally:
             con.close()
 
@@ -1883,15 +1924,16 @@ class DuckDBSQLiteBackend:
         """
         con = self._connect(read_only=True)
         try:
-            rows = con.execute(
-                """
-                SELECT ast.artifact_id, ast.artifact_state_id, a.name, a.artifact_type
-                FROM artifact_states ast
-                JOIN artifacts a ON a.artifact_id = ast.artifact_id
-                WHERE ast.analysis_state_id = ?
-                """,
-                _p(state_id),
-            ).fetchall()
+            held = self._state_artifact_rows(con, state_id=state_id)
+            info = {}
+            if held:
+                ids = sorted({r[1] for r in held})
+                marks = ",".join("?" * len(ids))
+                info = {r[0]: r[1:] for r in con.execute(
+                    f"SELECT artifact_id, name, artifact_type FROM artifacts WHERE artifact_id IN ({marks})",
+                    _p(*ids)).fetchall()}
+            rows = [(artifact_id, artifact_state_id, *info[artifact_id])
+                    for _sid, artifact_id, artifact_state_id in held if artifact_id in info]
             results = []
             for artifact_id, artifact_state_id, name, artifact_type in rows:
                 origin = con.execute(

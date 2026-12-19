@@ -1,0 +1,142 @@
+"""Readers take a state's artifacts from its mapping rows when it has any, and from its artifact rows otherwise."""
+import pandas as pd
+import pytest
+
+from tracker import DuckDBSQLiteBackend, RuntimeTracker
+
+
+@pytest.fixture
+def rt(tmp_path):
+    return RuntimeTracker(DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a"), "s1")
+
+
+def _frame(rt, name, values):
+    rt.trace_step(func=lambda: pd.DataFrame({"v": values}), func_name=f"make_{name}", raw_line=f"{name} = make_{name}()",
+                  args=[], kwargs={}, targets=[name])
+    rt.storage.settle()
+    return rt._current_state_id
+
+
+def _plain(rt, i=0):
+    rt.trace_step(func=lambda n: None, func_name="note", raw_line=f"note({i})", args=[i], kwargs={}, targets=[])
+    rt.storage.settle()
+    return rt._current_state_id
+
+
+def _version(rt, state_id):
+    return rt.storage.load_output_artifact_state_id(state_id)
+
+
+def _artifact(rt, version):
+    return rt.storage.load_artifact_refs([version])[version]["artifact_id"]
+
+
+def _map(rt, state_id, mapping):
+    rt.storage.save_state_artifacts_async(state_id, mapping)
+    rt.storage.settle()
+
+
+def _listed(rt, state_id):
+    return [x["artifact_state_id"] for x in rt.storage.load_state_artifacts(state_id)]
+
+
+def test_a_mapped_state_lists_its_mapped_versions(rt):
+    sa, _sb = _frame(rt, "a", [1]), _frame(rt, "b", [2])
+    p = _plain(rt)
+    v_a = _version(rt, sa)
+    _map(rt, p, {_artifact(rt, v_a): v_a})
+
+    assert _listed(rt, p) == [v_a]
+
+
+def test_an_unmapped_state_lists_its_rows_as_before(rt):
+    _frame(rt, "a", [1]); _frame(rt, "b", [2])
+    p = _plain(rt)
+    con = rt.storage._connect(read_only=True)
+    try:
+        rows = con.execute("SELECT artifact_state_id FROM artifact_states WHERE analysis_state_id = ?", [p]).fetchall()
+    finally:
+        con.close()
+
+    assert rows and sorted(_listed(rt, p)) == sorted(r[0] for r in rows)
+
+
+def test_states_rich_gives_the_mapped_versions(rt):
+    sa, _sb = _frame(rt, "a", [1]), _frame(rt, "b", [2])
+    p = _plain(rt)
+    v_a = _version(rt, sa)
+    _map(rt, p, {_artifact(rt, v_a): v_a})
+
+    rich = {s["state_id"]: s for s in rt.storage.load_states_rich(rt._history.history_id)}
+
+    assert rich[p]["artifact_state_ids"] == [v_a]
+    assert rich[sa]["artifact_state_ids"]  # an unmapped state keeps its rows
+
+
+def test_a_state_whose_mapping_was_never_stored_still_reads(rt):
+    sa = _frame(rt, "a", [1])
+    _frame(rt, "b", [2])
+    p = _plain(rt)
+
+    assert _listed(rt, p)
+    assert any(s["state_id"] == p and s["artifact_state_ids"] for s in rt.storage.load_states_rich(rt._history.history_id))
+    assert _version(rt, sa) is not None
+    assert rt.storage.load_artifact_lifecycle(sa)
+    assert rt.storage.load_artifact_lifecycle(p) == []
+
+
+def test_lifecycle_starts_from_the_states_own_version(rt):
+    _frame(rt, "a", [1])
+    sb = _frame(rt, "b", [2])
+    rt.trace_step(func=lambda: pd.DataFrame({"v": [3]}), func_name="make_a2", raw_line="a = make_a2()",
+                  args=[], kwargs={}, targets=["a"])
+    rt.storage.settle()
+    sa2 = rt._current_state_id
+
+    chain = rt.storage.load_artifact_lifecycle(sa2)
+
+    assert chain and sa2 in [c["state_id"] for c in chain]
+    assert sb not in [c["state_id"] for c in chain]
+    assert {c["func_name"] for c in chain} >= {"make_a2"}
+
+
+def test_lifecycle_of_a_mapped_artifact_lists_each_version_once(rt):
+    sa = _frame(rt, "a", [1])
+    v1 = _version(rt, sa)
+    rt.trace_step(func=lambda: pd.DataFrame({"v": [2]}), func_name="make_a2", raw_line="a = make_a2()",
+                  args=[], kwargs={}, targets=["a"])
+    rt.storage.settle()
+    sa2 = rt._current_state_id
+    v2 = _version(rt, sa2)
+    p = _plain(rt)
+    art = _artifact(rt, v2)  # the mapping is written by hand: v1 and v2 stand as two versions of one artifact
+    _map(rt, sa, {art: v1})
+    _map(rt, sa2, {art: v2})
+    _map(rt, p, {art: v2})
+
+    chain = rt.storage.load_artifact_lifecycle(sa2)
+
+    assert [c["state_id"] for c in chain] == [sa, sa2]
+    assert [c["func_name"] for c in chain] == ["make_a", "make_a2"]
+
+
+def test_the_visualisation_takes_the_states_own_artifact(rt):
+    pytest.importorskip("networkx")
+    pytest.importorskip("plotly")
+    from tracker import visualizations
+
+    sa = _frame(rt, "a", [1, 2, 3])
+    _frame(rt, "b", [4])
+    p = _plain(rt)
+    v_a = _version(rt, sa)
+    con = rt.storage._connect(read_only=True)
+    try:
+        own = con.execute("SELECT mime_type, size_bytes FROM artifact_states WHERE artifact_state_id = ?",
+                          [v_a]).fetchone()
+    finally:
+        con.close()
+
+    pairs = visualizations._artifact_by_state(rt.storage, rt._history.history_id)
+
+    assert pairs[sa] == tuple(own)
+    assert p not in pairs

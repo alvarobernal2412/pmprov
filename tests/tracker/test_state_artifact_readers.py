@@ -2,12 +2,19 @@
 import pandas as pd
 import pytest
 
+from tests.tracker.old_form import record_like_0_11
 from tracker import DuckDBSQLiteBackend, RuntimeTracker
 
 
 @pytest.fixture
 def rt(tmp_path):
     return RuntimeTracker(DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a"), "s1")
+
+
+@pytest.fixture
+def old_rt(rt, monkeypatch):
+    """A tracker that records like 0.11: stand-in rows for untouched artifacts, no mapping rows."""
+    return record_like_0_11(rt, monkeypatch)
 
 
 def _frame(rt, name, values):
@@ -32,7 +39,7 @@ def _artifact(rt, version):
 
 
 def _map(rt, state_id, mapping):
-    rt.storage.save_state_artifacts_async(state_id, mapping)
+    getattr(rt, "write_mapping", rt.storage.save_state_artifacts_async)(state_id, mapping)
     rt.storage.settle()
 
 
@@ -40,7 +47,8 @@ def _listed(rt, state_id):
     return [x["artifact_state_id"] for x in rt.storage.load_state_artifacts(state_id)]
 
 
-def test_a_mapped_state_lists_its_mapped_versions(rt):
+def test_a_mapped_state_lists_its_mapped_versions(old_rt):
+    rt = old_rt
     sa, _sb = _frame(rt, "a", [1]), _frame(rt, "b", [2])
     p = _plain(rt)
     v_a = _version(rt, sa)
@@ -49,7 +57,8 @@ def test_a_mapped_state_lists_its_mapped_versions(rt):
     assert _listed(rt, p) == [v_a]
 
 
-def test_an_unmapped_state_lists_its_rows_as_before(rt):
+def test_an_unmapped_state_lists_its_rows_as_before(old_rt):
+    rt = old_rt
     _frame(rt, "a", [1]); _frame(rt, "b", [2])
     p = _plain(rt)
     con = rt.storage._connect(read_only=True)
@@ -61,7 +70,8 @@ def test_an_unmapped_state_lists_its_rows_as_before(rt):
     assert rows and sorted(_listed(rt, p)) == sorted(r[0] for r in rows)
 
 
-def test_states_rich_gives_the_mapped_versions(rt):
+def test_states_rich_gives_the_mapped_versions(old_rt):
+    rt = old_rt
     sa, _sb = _frame(rt, "a", [1]), _frame(rt, "b", [2])
     p = _plain(rt)
     v_a = _version(rt, sa)

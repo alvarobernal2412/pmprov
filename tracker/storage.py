@@ -836,7 +836,7 @@ class DuckDBSQLiteBackend:
                                 _p(str(uuid.uuid4()), new_step_id, *delta_row))
 
                 # A state may carry its own data file plus aliases to untouched
-                # artifacts (see _link_untouched_artifacts). Aliases resolve through
+                # artifacts (older histories). Aliases resolve through
                 # the source history, so prefer the data-bearing row to keep the
                 # clone independent.
                 art_row = con.execute(
@@ -887,29 +887,9 @@ class DuckDBSQLiteBackend:
                                            parent_artifact_state_id=parent_artifact_state_id)
         if kind in ("ui_state_alias", "artifact_alias"):
             # Same mechanism, two names: "ui_state_alias" for a UI-interaction
-            # step's own artifact, "artifact_alias" for every OTHER artifact
-            # that step didn't touch (see _link_untouched_artifacts).
+            # step's own artifact; "artifact_alias" is what older histories used.
             return self._save_ui_state_alias(node_id, parent_artifact_state_id=parent_artifact_state_id)
-        if kind == "artifact_links":
-            return self._save_artifact_links(node_id, obj)
         return self._save_dataframe(node_id, obj)
-
-    def _save_artifact_links(self, node_id: str, links: dict) -> Optional[str]:
-        """Write ``<node_id>.links.ui_alias.json`` = {"links": {artifact_id: artifact_state_id}}. No data copy.
-
-        One file for every artifact a step did not touch (see _link_untouched_artifacts in runtime.py): each is
-        linked to the artifact state that holds its content. load_artifact finds the target under the artifact's
-        id. The name ends in ``.ui_alias.json`` as every alias file does, and differs from the step's own
-        ``<node_id>.ui_alias.json`` (a UI-interaction step's alias), which it must not overwrite.
-        """
-        try:
-            path = self.artifact_dir / f"{node_id}.links.ui_alias.json"
-            with open(str(path), "w", encoding="utf-8") as f:
-                json.dump({"links": dict(links)}, f)
-            return str(path)
-        except Exception as e:
-            log_storage_error(e, component="_save_artifact_links", node_id=node_id)
-            return None
 
     def _save_ui_state_alias(self, node_id: str, *, parent_artifact_state_id: str) -> Optional[str]:
         """Write ``<node_id>.ui_alias.json`` = {parent_artifact_state_id}. No data copy.

@@ -343,12 +343,12 @@ class RuntimeTracker:
         self._block_pre: dict[str, dict] = {}  # raw_line -> pre-loop snapshots (see begin_block)
         # name -> (ref to the object, fingerprint) for every bound variable that can change
         self._tracked: dict[str, tuple[Any, str]] = {}
-        # artifact_id -> latest artifact_state_id, across ALL tracked artifacts
-        # (not keyed by Python object identity like the two above) -- lets
-        # every new AnalysisState link the complete current artifact set, not
-        # just whatever this one step happened to touch. See
-        # _link_untouched_artifacts().
-        self._artifact_id_to_latest_state: dict[str, str] = {}
+        # artifact state id -> its artifact id, and stand-in id -> the version it stands for;
+        # together they turn the bindings into the state's artifact -> version mapping.
+        self._artifact_of: dict[str, str] = {}
+        self._real_version: dict[str, str] = {}
+        # artifact id -> version created by the step being recorded (any path)
+        self._created: dict[str, str] = {}
         # variable name -> artifact_state_id as of the current state; persisted
         # per state so restore_state() never re-derives names or lineage.
         self._bindings: dict[str, str] = {}
@@ -566,7 +566,9 @@ class RuntimeTracker:
         self._registered_refs = {}
         self._block_pre = {}
         self._tracked = {}
-        self._artifact_id_to_latest_state = {}
+        self._artifact_of = {}
+        self._real_version = {}
+        self._created = {}
         self._bindings = {}
         self._operation_cache = {}
         self._abstraction_registry = {}
@@ -602,6 +604,7 @@ class RuntimeTracker:
 
         self._cell_executions = storage.load_cell_executions(history_id)
         self._bindings = storage.load_state_bindings(self._current_state_id)
+        self._load_refs()
         self._pending_checkout_state_id = None
         self._pending_checkout_branch_name = None
         self._step_observers = []
@@ -772,6 +775,7 @@ class RuntimeTracker:
 
         step_id = _uid()
         output_state_id = _uid()
+        self._created = {}
 
         # Ensure DataFrame args are persisted so they can be referenced as
         # ArtifactStateParameterValue (enabling replay_state to reconstruct them).
@@ -933,10 +937,8 @@ class RuntimeTracker:
                 self._bindings.pop(out_name, None)
                 self._tracked.pop(out_name, None)
         self._refresh_tracked(output_state_id, input_state_id, func_name, persisted_names, stored_now, touched)
-        # Every state is a complete snapshot of the artifact set: link every
-        # OTHER already-known artifact forward to this state too, aliased
-        # rather than re-persisted (see _link_untouched_artifacts).
-        self._link_untouched_artifacts(output_state_id, touched)
+        # Every state maps each artifact it holds to its version; nothing is written for untouched ones.
+        self.storage.save_state_artifacts_async(output_state_id, self._state_mapping())
         self.storage.save_state_bindings_async(output_state_id, self._bindings)
 
         # Record this execution for future divergence checks on this func.
@@ -1019,6 +1021,7 @@ class RuntimeTracker:
         )
         self._current_state_id = state_id
         self._bindings = self.storage.load_state_bindings(state_id)
+        self._load_refs()
         self._tracked = {}
         self._pending_checkout_state_id = state_id
         self._pending_checkout_branch_name = branch_name
@@ -1346,63 +1349,32 @@ class RuntimeTracker:
                 self._registered_refs[obj_python_id] = weakref.ref(obj)
             except TypeError:
                 self._registered_refs.pop(obj_python_id, None)
-        self._artifact_id_to_latest_state[artifact_id] = artifact_state.artifact_state_id
+        self._artifact_of[artifact_state.artifact_state_id] = artifact_id
+        self._created[artifact_id] = artifact_state.artifact_state_id
         return {"artifact_obj": artifact, "artifact_state_obj": artifact_state}
 
-    def _link_untouched_artifacts(
-        self, output_state_id: str, touched_artifact_id: Any = None,
-    ) -> None:
-        """
-        Every AnalysisState is meant to be a complete snapshot of the current
-        artifact set, not just whatever this one step happened to touch. For
-        every artifact this step did NOT modify, link it forward to
-        output_state_id via a cheap alias row instead of re-serializing it --
-        a histogram/data_explorer render, or any step that isn't a data
-        transform, should never trigger a duplicate Parquet write of
-        artifacts it never touched.
-
-        One step writes ONE link file, {artifact_id: artifact_state_id}, for
-        all of them, and every alias row of the step points at that file
-        (storage.load_artifact looks the artifact's id up in it). Each link
-        targets the artifact state that holds the content (the artifact's
-        own last row), not the previous step's link, so reading a link is one
-        hop however many steps passed.
-
-        Known cost trade-off: still one alias ROW per untouched artifact per
-        step (queued, written in bulk by the writer thread), so the database
-        grows with steps x distinct artifacts. The file work is constant per
-        step.
-        """
-        if isinstance(touched_artifact_id, (set, frozenset)):
-            touched = touched_artifact_id
-        else:
-            touched = {touched_artifact_id}
-        links = {
-            artifact_id: latest_state_id
-            for artifact_id, latest_state_id in self._artifact_id_to_latest_state.items()
-            if artifact_id not in touched
-        }
-        if not links:
-            return
+    def _load_refs(self) -> None:
+        """Rebuild the artifact and stand-in lookups for the current bindings (resume, checkout)."""
         try:
-            links_path = self.storage.save_artifact(output_state_id, links, kind="artifact_links")
-            if not links_path:
-                return
-            checksum_hex, size_bytes = _checksum_and_size(links_path)
-            for artifact_id in links:
-                alias_state = ArtifactState(
-                    artifact_state_id=_uid(),
-                    artifact_id=artifact_id,
-                    analysis_state_id=output_state_id,
-                    mime_type="application/x-pmprov-ui-alias+json",
-                    checksum=f"sha256:{checksum_hex}",
-                    content_ref=links_path,
-                    size_bytes=size_bytes,
-                )
-                self.storage.save_artifact_records_async(None, alias_state, self._history.history_id)
+            refs = self.storage.load_artifact_refs(list(self._bindings.values()))
         except Exception as e:
-            log_trace_warning("untouched-artifact link failed",
-                              step="link_untouched_artifacts", output_state_id=output_state_id, error=e)
+            log_trace_warning("artifact references could not be loaded", step="load_refs", error=e)
+            return
+        for state_id, ref in refs.items():
+            self._artifact_of[state_id] = ref["artifact_id"]
+            if ref["real_artifact_state_id"] != state_id:
+                self._real_version[state_id] = ref["real_artifact_state_id"]
+
+    def _state_mapping(self) -> dict[str, str]:
+        """artifact id -> the version that holds its content, for every binding plus what this step created."""
+        mapping: dict[str, str] = {}
+        for version in self._bindings.values():
+            artifact_id = self._artifact_of.get(version)
+            if artifact_id is not None:
+                mapping[artifact_id] = self._real_version.get(version, version)
+        for artifact_id, version in self._created.items():
+            mapping[artifact_id] = self._real_version.get(version, version)
+        return mapping
 
     def _make_param_value(self, param_id: str, step_id: str, value: Any):
         """Map a runtime Python value to the appropriate ParameterValue subclass."""

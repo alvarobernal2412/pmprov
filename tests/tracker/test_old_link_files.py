@@ -8,35 +8,14 @@ are: a link whose file names a state of another artifact is read from the rows i
 import pandas as pd
 import pytest
 
-from models import ArtifactState
 from tracker import DuckDBSQLiteBackend, RuntimeTracker
-from tracker import runtime as runtime_module
-
-ALIAS = "application/x-pmprov-ui-alias+json"
-
-
-def _link_as_before_0_12(self, output_state_id, touched_artifact_id=None):
-    """`RuntimeTracker._link_untouched_artifacts` as it was in 0.11."""
-    for artifact_id, latest_state_id in list(self._artifact_id_to_latest_state.items()):
-        if artifact_id == touched_artifact_id or (
-            isinstance(touched_artifact_id, (set, frozenset)) and artifact_id in touched_artifact_id
-        ):
-            continue
-        alias_path = self.storage.save_artifact(output_state_id, None, kind="artifact_alias",
-                                                parent_artifact_state_id=latest_state_id)
-        checksum_hex, size_bytes = runtime_module._checksum_and_size(alias_path)
-        alias_state = ArtifactState(
-            artifact_state_id=runtime_module._uid(), artifact_id=artifact_id, analysis_state_id=output_state_id,
-            mime_type=ALIAS, checksum=f"sha256:{checksum_hex}", content_ref=alias_path, size_bytes=size_bytes,
-        )
-        self.storage.save_artifact_records_async(None, alias_state, self._history.history_id)
-        self._artifact_id_to_latest_state[artifact_id] = alias_state.artifact_state_id
-
+from tests.tracker.old_form import ALIAS, record_like_0_11
 
 @pytest.fixture
 def rt(tmp_path, monkeypatch):
-    monkeypatch.setattr(RuntimeTracker, "_link_untouched_artifacts", _link_as_before_0_12)
-    return RuntimeTracker(DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a"), "s1")
+    """A tracker that records like 0.11: aliases for untouched artifacts, no state -> version rows."""
+    return record_like_0_11(
+        RuntimeTracker(DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a"), "s1"), monkeypatch)
 
 
 def _settle(rt):

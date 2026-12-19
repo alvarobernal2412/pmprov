@@ -53,16 +53,26 @@ def test_a_batch_of_many_rows_is_stored(rt):
     assert len(rt.storage.load_state_artifact_map("s1")) == 100
 
 
+def _stand_in_of(rt, state_id):
+    """The stand-in version a UI step stored for itself."""
+    con = rt.storage._connect(read_only=True)
+    try:
+        return con.execute("SELECT artifact_state_id FROM artifact_states WHERE analysis_state_id = ?",
+                           [state_id]).fetchone()[0]
+    finally:
+        con.close()
+
+
 def test_refs_give_artifact_type_and_the_real_version(rt):
-    rt.trace_step(func=lambda: pd.DataFrame({"v": [1]}), func_name="make_a", raw_line="a = make_a()",
+    frame = pd.DataFrame({"v": [1]})
+    rt.trace_step(func=lambda: frame, func_name="make_a", raw_line="a = make_a()",
                   args=[], kwargs={}, targets=["a"])
     first = rt._current_state_id
     rt.storage.settle()
     (real,) = rt.storage.load_state_artifacts(first)
-    rt.trace_ui_step(widget_type="slider", changed={"v": 1}, df=pd.DataFrame({"v": [1]}))
+    rt.trace_ui_step(widget_type="slider", changed={"v": 1}, df=frame)
     rt.storage.settle()
-    standin = next(a for a in rt.storage.load_state_artifacts(rt._current_state_id)
-                   if a["artifact_state_id"] != real["artifact_state_id"])
+    standin = {"artifact_state_id": _stand_in_of(rt, rt._current_state_id)}
     real_id, art = real["artifact_state_id"], real["artifact_id"]
 
     refs = rt.storage.load_artifact_refs([real_id, standin["artifact_state_id"], "missing"])
@@ -89,14 +99,14 @@ def test_a_database_of_the_old_form_gets_the_table_when_opened(tmp_path):
 
 
 def test_refs_of_real_single_target_stand_in_and_missing_use_one_connection(rt, monkeypatch):
-    rt.trace_step(func=lambda: pd.DataFrame({"v": [1]}), func_name="make_a", raw_line="a = make_a()",
+    frame = pd.DataFrame({"v": [1]})
+    rt.trace_step(func=lambda: frame, func_name="make_a", raw_line="a = make_a()",
                   args=[], kwargs={}, targets=["a"])
     rt.storage.settle()
     (real,) = rt.storage.load_state_artifacts(rt._current_state_id)
-    rt.trace_ui_step(widget_type="slider", changed={"v": 1}, df=pd.DataFrame({"v": [1]}))
+    rt.trace_ui_step(widget_type="slider", changed={"v": 1}, df=frame)
     rt.storage.settle()
-    standin = next(a for a in rt.storage.load_state_artifacts(rt._current_state_id)
-                   if a["artifact_state_id"] != real["artifact_state_id"])["artifact_state_id"]
+    standin = _stand_in_of(rt, rt._current_state_id)
     calls = []
     original = rt.storage._connect
     monkeypatch.setattr(rt.storage, "_connect", lambda *a, **k: calls.append(1) or original(*a, **k))

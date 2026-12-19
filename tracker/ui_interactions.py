@@ -126,6 +126,7 @@ def _trace_ui_step(
                           step="param_values", func_name=func_name, error=e)
 
     artifact_records: dict = {}
+    self._created = {}
     artifact_path: Optional[str] = None
     if df is not None:
         parent_artifact_state_id = self._lookup_artifact_state(df)
@@ -137,6 +138,8 @@ def _trace_ui_step(
                 )
                 if artifact_path:
                     artifact_records = self._build_artifact_records(df, output_state_id, artifact_path)
+                    stand_in = artifact_records["artifact_state_obj"].artifact_state_id
+                    self._real_version[stand_in] = self._real_version.get(parent_artifact_state_id, parent_artifact_state_id)
             except Exception as e:
                 log_trace_warning("UI interaction artifact alias failed",
                                   step="ui_artifact_alias", func_name=func_name, error=e)
@@ -160,19 +163,14 @@ def _trace_ui_step(
     # deltas table (e.g. visualizations.py) see an explicit marker rather
     # than a missing row that looks like an omission.
     self.storage.save_delta_async({"kind": "ui_interaction"}, step_id)
-    _touched_artifact_id = None
     if artifact_path:
         artifact_state_obj = artifact_records.get("artifact_state_obj")
         if artifact_state_obj:
             self.storage.save_artifact_records_async(
                 artifact_records.get("artifact_obj"), artifact_state_obj, self._history.history_id
             )
-            _touched_artifact_id = artifact_state_obj.artifact_id
-    # Every state is a complete snapshot of the artifact set -- link every
-    # OTHER already-known artifact forward too (see _link_untouched_artifacts
-    # in runtime.py). df's own artifact was just aliased above; this covers
-    # everything else the notebook has ever produced.
-    self._link_untouched_artifacts(output_state_id, _touched_artifact_id)
+    # Every state maps each artifact it holds to its version (the alias above stands for df's own).
+    self.storage.save_state_artifacts_async(output_state_id, self._state_mapping())
     # A UI interaction rebinds no variable: the state keeps the current bindings.
     self.storage.save_state_bindings_async(output_state_id, self._bindings)
 

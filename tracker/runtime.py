@@ -307,6 +307,24 @@ def _is_row_filter(pre_snap: dict, post_snap: dict) -> bool:
     )
 
 
+_GENERATED_PREFIXES = ("dataframe", "object")
+
+
+def _generated_label(prefix: str, artifact_id: str) -> str:
+    """Binding label of an output no variable holds: ``<prefix>_<first 8 of its artifact id>``."""
+    return f"{prefix}_{artifact_id[:8]}"
+
+
+def _is_generated_label(name: str, artifact_id: str) -> bool:
+    """Whether *name* is the label ``_generated_label`` gives the output of *artifact_id*.
+
+    Built from the same prefixes and the stored artifact id, so it cannot drift from the generator.
+    Limit: a user variable literally named ``dataframe_<8 hex>`` that holds that very artifact would
+    be taken for a generated label and dropped from later states.
+    """
+    return any(name == _generated_label(p, artifact_id) for p in _GENERATED_PREFIXES)
+
+
 class RuntimeTracker:
     """
     Stateful provenance tracker for one notebook session.
@@ -370,6 +388,8 @@ class RuntimeTracker:
         self._artifact_types: dict[str, str] = {}
         # artifact id -> version created by the step being recorded (any path)
         self._created: dict[str, str] = {}
+        # generated labels of no-target outputs, bound only at the state of their own step
+        self._transient_labels: set[str] = set()
         # variable name -> artifact_state_id as of the current state; persisted
         # per state so restore_state() never re-derives names or lineage.
         self._bindings: dict[str, str] = {}
@@ -591,6 +611,7 @@ class RuntimeTracker:
         self._real_version = {}
         self._artifact_types = {}
         self._created = {}
+        self._transient_labels = set()
         self._bindings = {}
         self._operation_cache = {}
         self._abstraction_registry = {}
@@ -899,6 +920,9 @@ class RuntimeTracker:
         # One artifact per output: a tuple result bound to several names, or a
         # loop block that changed several frames, stores each separately.
         outputs = self._split_outputs(output, names, named_outputs)
+        if len(outputs) == 1 and outputs[0][0] is None and len(names) > 1:
+            # one output for several targets: a stable label, so a run again is a new version
+            outputs = [(", ".join(names), outputs[0][1])]
         persisted: list[tuple[Optional[str], dict]] = []  # (name, artifact records)
         alias_of: Optional[str] = None  # df2 = df: the version df2 shares, when df already has one
         if getattr(func, "_provtrack_alias", False) and outputs and outputs[0][0]:
@@ -942,27 +966,35 @@ class RuntimeTracker:
             persisted_names.add(alias_name)
             stored_now[id(alias_obj)] = alias_of
             self._track(alias_name, alias_obj)
-        for out_name, records in persisted:
-            artifact_state_obj = records["artifact_state_obj"]
-            self.storage.save_artifact_records_async(
-                records.get("artifact_obj"), artifact_state_obj, self._history.history_id
-            )
-            touched.add(artifact_state_obj.artifact_id)
-            label = out_name or f"{records['label']}_{artifact_state_obj.artifact_id[:8]}"
-            self._bindings[label] = artifact_state_obj.artifact_state_id
-            persisted_names.add(label)
-            stored_now[id(records["obj"])] = artifact_state_obj.artifact_state_id
-            self._track(label, records["obj"])
-        # A name rebound to something that was not stored must not keep
-        # pointing at its previous value.
-        for out_name, _ in outputs:
-            if out_name and out_name not in persisted_names:
-                self._bindings.pop(out_name, None)
-                self._tracked.pop(out_name, None)
-        self._refresh_tracked(output_state_id, input_state_id, func_name, persisted_names, stored_now, touched)
-        # Every state maps each artifact it holds to its version; nothing is written for untouched ones.
-        self.storage.save_state_artifacts_async(output_state_id, self._state_mapping())
-        self.storage.save_state_bindings_async(output_state_id, self._bindings)
+        # Labels of a no-target output loaded by resume/checkout belong to that state only.
+        self._drop_transient_labels()
+        try:
+            for out_name, records in persisted:
+                artifact_state_obj = records["artifact_state_obj"]
+                self.storage.save_artifact_records_async(
+                    records.get("artifact_obj"), artifact_state_obj, self._history.history_id
+                )
+                touched.add(artifact_state_obj.artifact_id)
+                label = out_name or _generated_label(records["label"], artifact_state_obj.artifact_id)
+                if not out_name:
+                    self._transient_labels.add(label)
+                self._bindings[label] = artifact_state_obj.artifact_state_id
+                persisted_names.add(label)
+                stored_now[id(records["obj"])] = artifact_state_obj.artifact_state_id
+                self._track(label, records["obj"])
+            # A name rebound to something that was not stored must not keep
+            # pointing at its previous value.
+            for out_name, _ in outputs:
+                if out_name and out_name not in persisted_names:
+                    self._bindings.pop(out_name, None)
+                    self._tracked.pop(out_name, None)
+            self._refresh_tracked(output_state_id, input_state_id, func_name, persisted_names, stored_now, touched)
+            # Every state maps each artifact it holds to its version; nothing is written for untouched ones.
+            self.storage.save_state_artifacts_async(output_state_id, self._state_mapping())
+            self.storage.save_state_bindings_async(output_state_id, self._bindings)
+        finally:
+            # An output no variable holds is listed at its own state only.
+            self._drop_transient_labels()
 
         # Record this execution for future divergence checks on this func.
         self._cell_executions.setdefault(func_name, []).append({
@@ -1393,8 +1425,22 @@ class RuntimeTracker:
                 return None
         return artifact_id
 
+    def _drop_transient_labels(self) -> None:
+        for label in self._transient_labels:
+            self._bindings.pop(label, None)
+            self._tracked.pop(label, None)
+        self._transient_labels.clear()
+
+    def _mark_generated_labels(self) -> None:
+        """After loading a state's bindings, mark the generated labels so the next step drops them."""
+        for name, version in self._bindings.items():
+            artifact_id = self._artifact_of.get(version)
+            if artifact_id is not None and _is_generated_label(name, artifact_id):
+                self._transient_labels.add(name)
+
     def _load_refs(self) -> None:
         """Rebuild the artifact and stand-in lookups for the current bindings (resume, checkout)."""
+        self._transient_labels.clear()
         try:
             refs = self.storage.load_artifact_refs(list(self._bindings.values()))
         except Exception as e:
@@ -1413,6 +1459,7 @@ class RuntimeTracker:
             kind = _MIME_KINDS.get(mimes.get(ref["real_artifact_state_id"], ""))
             if kind is not None:
                 self._artifact_types[ref["artifact_id"]] = f"{ref['artifact_type']}/{kind}"
+        self._mark_generated_labels()
 
     def _state_mapping(self) -> dict[str, str]:
         """artifact id -> the version that holds its content, for every binding plus what this step created."""

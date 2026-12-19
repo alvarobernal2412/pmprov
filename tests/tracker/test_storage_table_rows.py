@@ -96,6 +96,69 @@ def test_settle_waits_for_every_queued_row(tmp_path):
         con.close()
 
 
+def test_settle_does_not_return_while_the_last_flush_is_writing(tmp_path, monkeypatch):
+    """A flush clears the queued flag when it starts, not when it has stored its rows: `settle` must not read that as done."""
+    storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    gate, second_flush_writing, finish_write, settle_may_look, settle_waiting = (threading.Event() for _ in range(5))
+    settle_thread = []
+
+    class HoldSettle:
+        """The pending lock; the settling thread waits before each use, so the writer is ahead of it."""
+
+        def __init__(self, lock):
+            self._lock = lock
+
+        def __enter__(self):
+            if settle_waiting.is_set() and threading.get_ident() == settle_thread[0].ident:
+                settle_may_look.wait()
+            return self._lock.__enter__()
+
+        def __exit__(self, *exc):
+            return self._lock.__exit__(*exc)
+
+    calls, insert = [], DuckDBSQLiteBackend._insert_rows
+
+    def blocking_insert(con, table, width, rows):
+        calls.append(len(rows))
+        if len(calls) == 2:  # the second, last flush
+            second_flush_writing.set()
+            finish_write.wait()
+        insert(con, table, width, rows)
+
+    monkeypatch.setattr(DuckDBSQLiteBackend, "_insert_rows", staticmethod(blocking_insert))
+    storage._pending_lock = HoldSettle(storage._pending_lock)
+    submit = storage._executor.submit
+
+    def submit_and_note(function, /, *args, **kwargs):
+        future = submit(function, *args, **kwargs)
+        if settle_thread and threading.get_ident() == settle_thread[0].ident:
+            settle_waiting.set()  # from here on, what `settle` does after its task ran is held back
+        return future
+
+    storage._executor.submit = submit_and_note
+    storage._executor.submit(gate.wait)
+    count = storage._FLUSH_ROWS + 1
+    storage._queue_rows("artifact_states", [(f"as-{i}", "art", "s", "m", "c", "ref", 1) for i in range(count)])
+    settling = threading.Thread(target=storage.settle)
+    settle_thread.append(settling)
+    settling.start()
+    assert settle_waiting.wait(10)
+    gate.set()
+    assert second_flush_writing.wait(10)
+    settle_may_look.set()
+    settling.join(0.3)
+    still_waiting = settling.is_alive()
+    finish_write.set()
+    settling.join(10)
+
+    assert still_waiting, "settle returned while the last flush had not stored its rows"
+    con = storage._connect()
+    try:
+        assert con.execute("SELECT COUNT(*) FROM artifact_states").fetchone()[0] == count
+    finally:
+        con.close()
+
+
 def test_settle_opens_no_connection_when_nothing_is_queued(tmp_path, monkeypatch):
     storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
     storage.settle()

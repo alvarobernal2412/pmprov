@@ -398,10 +398,14 @@ class DuckDBSQLiteBackend:
         no connection. Never call it inside `reading()`: the writer needs the lock the block holds.
         """
         while True:
-            self._executor.submit(_nothing).result()
+            # Read before waiting: a flush clears the flag when it starts, not when it has stored its rows, so a
+            # flag read afterwards cannot tell that the last flush is still writing. With none queued, the one
+            # that may be running was dequeued before the task submitted below, which therefore runs after it.
             with self._pending_lock:
-                if not self._flush_queued:
-                    return
+                queued = self._flush_queued
+            self._executor.submit(_nothing).result()
+            if not queued:
+                return
 
     # ------------------------------------------------------------------
     # Writer sessions

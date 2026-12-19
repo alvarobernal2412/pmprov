@@ -946,7 +946,8 @@ class DuckDBSQLiteBackend:
                 if "links" in alias_data:  # one file for all the artifacts a step left untouched
                     target = alias_data["links"].get(artifact_id)
                 else:  # one target: a UI-interaction step's alias, or a link file written before 0.12
-                    target = alias_data["parent_artifact_state_id"]
+                    target = self._single_alias_target(artifact_state_id, artifact_id,
+                                                       alias_data["parent_artifact_state_id"])
                 if not target or target == artifact_state_id:
                     return None
                 return self.load_artifact(target)
@@ -960,6 +961,43 @@ class DuckDBSQLiteBackend:
             f"(artifact_state_id={artifact_state_id}). "
             "Add a handler here when support for this type is introduced."
         )
+
+    def _single_alias_target(self, artifact_state_id: str, artifact_id: str, written: str) -> str:
+        """The artifact state an alias file with one target stands for.
+
+        Before 0.12 a step wrote the links of all the artifacts it left untouched to one file name, each over the
+        one before, so the file kept the target of the last link only and every other link of that step (and a
+        UI-interaction step's own alias) read back as that artifact. An alias always stands for a state of its
+        own artifact, so a written target of another artifact (or one that is not stored) is such an overwritten
+        one. The link is then read from the rows: the last state of this artifact that holds content, recorded no later than the alias's
+        own state. Nothing stored is changed. Without such a state the written target is returned, as before.
+        """
+        with self.reading():
+            con = self._connect(read_only=True)
+            try:
+                row = con.execute(
+                    "SELECT artifact_id FROM artifact_states WHERE artifact_state_id = ?", _p(written),
+                ).fetchone()
+                if row is not None and row[0] == artifact_id:
+                    return written
+                found = con.execute(
+                    """
+                    SELECT x.artifact_state_id
+                    FROM artifact_states me
+                    JOIN analysis_states ms ON ms.state_id = me.analysis_state_id
+                    JOIN artifact_states x ON x.artifact_id = me.artifact_id
+                    JOIN analysis_states xs ON xs.state_id = x.analysis_state_id
+                    WHERE me.artifact_state_id = ?
+                      AND x.mime_type != 'application/x-pmprov-ui-alias+json'
+                      AND xs.timestamp <= ms.timestamp
+                    ORDER BY xs.timestamp DESC
+                    LIMIT 1
+                    """,
+                    _p(artifact_state_id),
+                ).fetchone()
+            finally:
+                con.close()
+        return found[0] if found else written
 
     def load_artifact_by_path(self, path: str) -> Any:
         """Load an artifact directly from its file path (Parquet, Plotly JSON, or filter JSON)."""

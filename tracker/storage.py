@@ -2006,6 +2006,20 @@ class DuckDBSQLiteBackend:
             con.close()
         return refs
 
+    def load_version_mimes(self, artifact_state_ids: list[str]) -> dict[str, str]:
+        """{artifact_state_id: mime type} for the stored ids, on one connection."""
+        mimes: dict[str, str] = {}
+        con = self._connect(read_only=True)
+        try:
+            for artifact_state_id in artifact_state_ids:
+                row = con.execute("SELECT mime_type FROM artifact_states WHERE artifact_state_id = ?",
+                                  _p(artifact_state_id)).fetchone()
+                if row is not None:
+                    mimes[artifact_state_id] = row[0]
+        finally:
+            con.close()
+        return mimes
+
     def _alias_target(self, con, artifact_state_id: str, artifact_id: str, content_ref: str) -> Optional[str]:
         """The artifact state a stand-in's file points at (None when it cannot be read)."""
         try:

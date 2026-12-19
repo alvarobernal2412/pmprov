@@ -277,6 +277,25 @@ def _infer_artifact_type(obj: Any) -> ArtifactType:
     return ArtifactType.OTHER
 
 
+def _identity_type(obj: Any) -> str:
+    """The artifact type plus how the object is stored: a name keeps its artifact only across the same one."""
+    if type(obj).__name__ == "DataFrame":
+        kind = "dataframe"
+    elif type(obj).__name__ == "Figure" and getattr(type(obj), "__module__", "").startswith("plotly"):
+        kind = "figure"
+    else:
+        kind = "pickle"
+    return f"{_infer_artifact_type(obj).value}/{kind}"
+
+
+_MIME_KINDS = {
+    "application/vnd.apache.parquet": "dataframe",
+    "application/x-pmprov-filter-index+json": "dataframe",
+    "application/vnd.plotly.v1+json": "figure",
+    "application/x-pmprov-pickle": "pickle",
+}
+
+
 def _is_row_filter(pre_snap: dict, post_snap: dict) -> bool:
     """True when a DataFrame step looks like a pure row filter: same columns+dtypes, fewer rows."""
     return (
@@ -347,6 +366,8 @@ class RuntimeTracker:
         # together they turn the bindings into the state's artifact -> version mapping.
         self._artifact_of: dict[str, str] = {}
         self._real_version: dict[str, str] = {}
+        # artifact id -> its type and storage kind ("other/pickle"), kept with _artifact_of
+        self._artifact_types: dict[str, str] = {}
         # artifact id -> version created by the step being recorded (any path)
         self._created: dict[str, str] = {}
         # variable name -> artifact_state_id as of the current state; persisted
@@ -568,6 +589,7 @@ class RuntimeTracker:
         self._tracked = {}
         self._artifact_of = {}
         self._real_version = {}
+        self._artifact_types = {}
         self._created = {}
         self._bindings = {}
         self._operation_cache = {}
@@ -890,6 +912,7 @@ class RuntimeTracker:
                     parent_pre=lead_pre or pre_snaps.get("arg_0", {}),
                     parent_frame=next((a for a in args if type(a).__name__ == "DataFrame"), None),
                     func_name=func_name,
+                    name=out_name,
                 )
                 if records:
                     persisted.append((out_name, records))
@@ -1222,7 +1245,7 @@ class RuntimeTracker:
                     continue
                 records = self._persist_output(
                     obj, node_id=_uid(), input_state_id=input_state_id,
-                    parent_pre={}, parent_frame=None, func_name=func_name,
+                    parent_pre={}, parent_frame=None, func_name=func_name, name=name,
                 )
                 if not records:
                     self._bindings.pop(name, None)
@@ -1250,7 +1273,7 @@ class RuntimeTracker:
 
     def _persist_output(
         self, obj: Any, *, node_id: str, input_state_id: str, parent_pre: dict,
-        parent_frame: Any, func_name: str,
+        parent_frame: Any, func_name: str, name: Optional[str] = None,
     ) -> Optional[dict]:
         """Store *obj* as an artifact; return its records (plus a ``label``) or None."""
         if obj is None:
@@ -1278,7 +1301,7 @@ class RuntimeTracker:
             )
             if not path:
                 return None
-            records = self._build_artifact_records(obj, node_id, path, label=label)
+            records = self._build_artifact_records(obj, node_id, path, label=label, name=name)
             records["label"] = label
             records["obj"] = obj
             return records if records.get("artifact_state_obj") else None
@@ -1293,6 +1316,7 @@ class RuntimeTracker:
         output_state_id: str,
         artifact_path: str,
         label: str = "dataframe",
+        name: Optional[str] = None,
     ) -> dict:
         """
         Build Artifact + ArtifactState Pydantic models for an output.
@@ -1301,7 +1325,8 @@ class RuntimeTracker:
         ``artifact_state_obj``.
         Side effects: updates _artifact_registry and _artifact_state_registry
         for frames and figures (mutable objects that keep an identity across
-        steps); other outputs are always a new artifact.
+        steps). Otherwise a bound ``name`` keeps the artifact it holds, when no other
+        name holds it and the type is the same; else the output is a new artifact.
         """
         obj_python_id = id(obj)
         checksum_hex, size_bytes = _checksum_and_size(artifact_path)
@@ -1313,11 +1338,14 @@ class RuntimeTracker:
             ref = self._registered_refs.get(obj_python_id)
             if ref is not None and ref() is obj:  # not a dead object whose id was reused
                 artifact_id = self._artifact_registry.get(obj_python_id)
+        identity_type = _identity_type(obj)
+        if artifact_id is None and name is not None:
+            artifact_id = self._artifact_held_by(name, identity_type)
         if artifact_id is None:
             artifact_id = _uid()
             artifact = Artifact(
                 artifact_id=artifact_id,
-                name=f"{label}_{artifact_id[:8]}",
+                name=name if name is not None else f"{label}_{artifact_id[:8]}",
                 artifact_type=_infer_artifact_type(obj),
             )
             if tracked:
@@ -1350,8 +1378,20 @@ class RuntimeTracker:
             except TypeError:
                 self._registered_refs.pop(obj_python_id, None)
         self._artifact_of[artifact_state.artifact_state_id] = artifact_id
+        self._artifact_types[artifact_id] = identity_type
         self._created[artifact_id] = artifact_state.artifact_state_id
         return {"artifact_obj": artifact, "artifact_state_obj": artifact_state}
+
+    def _artifact_held_by(self, name: str, identity_type: str) -> Optional[str]:
+        """The artifact *name* holds, if no other bound name holds it and its type is *identity_type*."""
+        version = self._bindings.get(name)
+        artifact_id = self._artifact_of.get(version) if version is not None else None
+        if artifact_id is None or self._artifact_types.get(artifact_id) != identity_type:
+            return None
+        for other, other_version in self._bindings.items():
+            if other != name and self._artifact_of.get(other_version) == artifact_id:
+                return None
+        return artifact_id
 
     def _load_refs(self) -> None:
         """Rebuild the artifact and stand-in lookups for the current bindings (resume, checkout)."""
@@ -1364,6 +1404,15 @@ class RuntimeTracker:
             self._artifact_of[state_id] = ref["artifact_id"]
             if ref["real_artifact_state_id"] != state_id:
                 self._real_version[state_id] = ref["real_artifact_state_id"]
+        try:
+            mimes = self.storage.load_version_mimes([r["real_artifact_state_id"] for r in refs.values()])
+        except Exception as e:
+            log_trace_warning("artifact kinds could not be loaded", step="load_refs", error=e)
+            return
+        for ref in refs.values():
+            kind = _MIME_KINDS.get(mimes.get(ref["real_artifact_state_id"], ""))
+            if kind is not None:
+                self._artifact_types[ref["artifact_id"]] = f"{ref['artifact_type']}/{kind}"
 
     def _state_mapping(self) -> dict[str, str]:
         """artifact id -> the version that holds its content, for every binding plus what this step created."""

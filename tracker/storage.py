@@ -322,6 +322,10 @@ class DuckDBSQLiteBackend:
         self._pending_rows: dict[str, list] = {}
         self._pending_lock = threading.Lock()
         self._flush_queued = False
+        # The active state last asked for per history, waiting to be written with those rows.
+        self._pending_active: dict[str, str] = {}
+        # Rows of the operation tables that are stored already: every step names its operation again.
+        self._written_rows: set[tuple] = set()
         # Single writer thread serialises all writes to the same DB file; consecutive tasks share one connection.
         self._executor = _WriteExecutor(self)
         # Block until schema is ready before accepting any async writes.
@@ -463,6 +467,23 @@ class DuckDBSQLiteBackend:
         if first_error is not None:
             raise first_error
 
+    @staticmethod
+    def _insert_new_rows(con, table: str, width: int, rows: list) -> bool:
+        """INSERT *rows*, which are expected to be new, in the order given. False when nothing was written.
+
+        DuckDB stores the rows of a multi-row INSERT OR REPLACE in an order of its own; a plain INSERT keeps
+        theirs, so the steps of a history stay stored in the order they were recorded, as when each was a
+        statement. A row that exists already makes the statement fail and write nothing: the caller then
+        writes the rows with INSERT OR REPLACE.
+        """
+        marks = "(" + ",".join("?" * width) + ")"
+        try:
+            con.execute(f"INSERT INTO {table} VALUES " + ",".join([marks] * len(rows)),
+                        _p(*[value for row in rows for value in row]))
+            return True
+        except Exception:
+            return False
+
     # From this many rows on, DuckDB gets them as one table (see _insert_table).
     _TABLE_ROWS = 32
 
@@ -532,13 +553,21 @@ class DuckDBSQLiteBackend:
         self._executor.submit(self._write_branch, branch)
 
     def save_state_async(self, state) -> None:
-        self._executor.submit(self._write_state, state)
+        self._queue_rows("analysis_states", [(
+            state.state_id, state.history_id, state.branch_id, state.produced_by_step_id or "",
+            state.derived_from_state_id or "", _now())])
 
     def save_step_async(self, step, func_name, raw_line, param_fingerprint, history_id) -> None:
-        self._executor.submit(self._write_step, step, func_name, raw_line, param_fingerprint, history_id)
+        self._queue_rows("analysis_steps", [(
+            step.step_id, history_id, step.input_state_id, step.output_state_id, step.agent_id, step.env_id,
+            step.operation_id, func_name, raw_line or "", param_fingerprint or "", _now())])
 
     def save_operation_async(self, op, op_type, step_category=None) -> None:
-        self._executor.submit(self._write_operation, op, op_type, step_category)
+        if step_category is not None:
+            self._queue_rows("step_categories", [(step_category.category_id, step_category.name)])
+        self._queue_rows("operation_types", [(op_type.type_id, op_type.name)])
+        self._queue_rows("operations", [(op.operation_id, op.name, op.operation_type_id,
+                                         getattr(op, "step_category_id", None))])
 
     def save_agent_async(self, agent, history_id) -> None:
         self._executor.submit(self._write_agent, agent, history_id)
@@ -554,15 +583,27 @@ class DuckDBSQLiteBackend:
         ])
 
     # Tables whose rows are queued and written together, in the order they are written, with their column count.
-    _BULK_TABLES = (("artifacts", 4), ("artifact_states", 7), ("state_bindings", 3), ("parameter_values", 5))
+    _BULK_TABLES = (("step_categories", 2), ("operation_types", 2), ("operations", 4), ("analysis_states", 6),
+                    ("analysis_steps", 11), ("deltas", 9), ("artifacts", 4), ("artifact_states", 7),
+                    ("state_bindings", 3), ("parameter_values", 5))
+    # Their rows are new and are stored in the order they were queued (see _insert_new_rows).
+    _ORDERED_TABLES = ("analysis_states", "analysis_steps", "deltas")
+    # Their rows say the same at every step; one that is stored is not written again (see _written_rows).
+    _REPEATED_TABLES = ("step_categories", "operation_types", "operations")
 
     def _queue_rows(self, table: str, rows: list) -> None:
         """Queue *rows* for *table*; one queued task writes everything that has piled up for the bulk tables.
 
         A step records an artifact state, a binding and a parameter value per variable, which adds up to tens of
         thousands of rows. One task and one statement for each of them made the queue take an hour to drain.
+        A step's own rows (its state, the step, its operation, its delta) wait here too: a statement and a
+        commit for each cost the writer about 25 ms a step.
         """
         with self._pending_lock:
+            if table in self._REPEATED_TABLES:
+                rows = [row for row in rows if (table, *row) not in self._written_rows]
+                if not rows:
+                    return
             self._pending_rows.setdefault(table, []).extend(rows)
             if self._flush_queued:
                 return
@@ -583,11 +624,12 @@ class DuckDBSQLiteBackend:
                     self._pending_rows[table] = rest
                 else:
                     del self._pending_rows[table]
+            active, self._pending_active = self._pending_active, {}
             more = bool(self._pending_rows)
             self._flush_queued = more
         if more:
             self._executor.submit(self._flush_rows)
-        if not pending:
+        if not pending and not active:
             return
         con = self._connect()
         try:
@@ -595,12 +637,28 @@ class DuckDBSQLiteBackend:
                 rows = pending.get(table)
                 if not rows:
                     continue
-                unique = list({row[0] if table in ("artifacts", "artifact_states", "parameter_values") else row[:2]:
+                unique = list({row[:2] if table == "state_bindings" else row[0]:
                                row for row in rows}.values())  # the last row queued for a key wins
                 try:
-                    self._insert_rows(con, table, width, unique)
+                    if table in self._ORDERED_TABLES:
+                        per_statement = max(1, 900 // width)
+                        for start in range(0, len(unique), per_statement):
+                            chunk = unique[start:start + per_statement]
+                            if not self._insert_new_rows(con, table, width, chunk):
+                                self._insert_rows(con, table, width, chunk)
+                    else:
+                        self._insert_rows(con, table, width, unique)
                 except Exception:
-                    pass  # the rows that failed are logged by _insert_rows; the others were written
+                    continue  # the rows that failed are logged by _insert_rows; the others were written
+                if table in self._REPEATED_TABLES:
+                    with self._pending_lock:
+                        self._written_rows.update((table, *row) for row in unique)
+            for history_id, state_id in active.items():
+                try:
+                    con.execute("UPDATE analysis_histories SET active_state_id=? WHERE history_id=?",
+                                _p(state_id, history_id))
+                except Exception as e:
+                    log_storage_error(e, component="_update_history_active_state", history_id=history_id)
             _commit(con)
         finally:
             con.close()
@@ -619,10 +677,20 @@ class DuckDBSQLiteBackend:
                                             for name, artifact_state_id in bindings.items()])
 
     def save_delta_async(self, delta: dict, step_id: str) -> None:
-        self._executor.submit(self._write_delta, delta, step_id)
+        self._queue_rows("deltas", [(
+            str(uuid.uuid4()), step_id, delta.get("kind", "unknown"), delta.get("mutation_type", ""),
+            delta.get("modification_type", ""), delta.get("rows_delta"),
+            json.dumps(delta.get("columns_added", [])), json.dumps(delta.get("columns_removed", [])),
+            json.dumps(delta.get("dtype_changes", {})))])
 
     def update_history_active_state_async(self, history_id: str, active_state_id: str) -> None:
-        self._executor.submit(self._update_history_active_state, history_id, active_state_id)
+        """The history's active state is written with the queued rows; only the last one asked for is."""
+        with self._pending_lock:
+            self._pending_active[history_id] = active_state_id
+            if self._flush_queued:
+                return
+            self._flush_queued = True
+        self._executor.submit(self._flush_rows)
 
     def save_pipeline_sync(self, pipeline_id: str, history_id: str, name: str) -> None:
         self._executor.submit(self._write_pipeline, pipeline_id, history_id, name).result()

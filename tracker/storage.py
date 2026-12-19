@@ -1848,15 +1848,21 @@ class DuckDBSQLiteBackend:
             mapped = con.execute(
                 "SELECT 1 FROM state_artifacts WHERE artifact_id = ? LIMIT 1", _p(artifact_id)).fetchone()
             if mapped:
-                # Each version once, at the earliest state that lists it.
-                rows = con.execute(select + """
-                    FROM (SELECT m.artifact_state_id, MIN(ms.timestamp) AS first_seen
-                          FROM state_artifacts m JOIN analysis_states ms ON ms.state_id = m.state_id
-                          WHERE m.artifact_id = ?
-                          GROUP BY m.artifact_state_id) v
+                # Each version once, at the earliest state that lists it. The versions an older (0.12) state
+                # created have no mapping rows: their own rows count at their own state.
+                rows = con.execute(select + f"""
+                    FROM (SELECT artifact_state_id, MIN(first_seen) AS first_seen FROM (
+                              SELECT m.artifact_state_id, ms.timestamp AS first_seen
+                              FROM state_artifacts m JOIN analysis_states ms ON ms.state_id = m.state_id
+                              WHERE m.artifact_id = ?
+                              UNION ALL
+                              SELECT o.artifact_state_id, os.timestamp
+                              FROM artifact_states o JOIN analysis_states os ON os.state_id = o.analysis_state_id
+                              WHERE o.artifact_id = ? AND o.mime_type != '{self._ALIAS_MIME}') u
+                          GROUP BY artifact_state_id) v
                     JOIN artifact_states ast ON ast.artifact_state_id = v.artifact_state_id
                     JOIN analysis_states st ON st.state_id = ast.analysis_state_id
-                """ + joins + " ORDER BY v.first_seen", _p(artifact_id)).fetchall()
+                """ + joins + " ORDER BY v.first_seen", _p(artifact_id, artifact_id)).fetchall()
             else:
                 rows = con.execute(select + """
                     FROM artifact_states ast

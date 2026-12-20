@@ -429,13 +429,22 @@ class DuckDBSQLiteBackend:
         Waits also for the rows that are written in batches: a flush writes a part of them and queues the next
         flush behind whatever was submitted meanwhile, so waiting for one task of one's own is not enough. Opens
         no connection. Never call it inside `reading()`: the writer needs the lock the block holds.
+
+        Rows queued again by a flush whose commit failed wait for the next flush: `settle` asks for one, once per
+        call, so a commit that keeps failing makes it return (the failure is logged) rather than wait forever.
         """
+        retried = False
         while True:
             # Read before waiting: a flush clears the flag when it starts, not when it has stored its rows, so a
             # flag read afterwards cannot tell that the last flush is still writing. With none queued, the one
             # that may be running was dequeued before the task submitted below, which therefore runs after it.
             with self._pending_lock:
+                retry = bool(self._pending_rows) and not self._flush_queued and not retried
+                if retry:  # rows of a flush that failed to commit, queued again with no flush to write them
+                    self._flush_queued = retried = True
                 queued = self._flush_queued
+            if retry:
+                self._executor.submit(self._flush_rows)
             done = self._executor.submit(_nothing)
             while True:
                 try:
@@ -730,6 +739,7 @@ class DuckDBSQLiteBackend:
         if not pending and not active:
             return
         con = self._connect()
+        written: list = []  # rows of the repeated tables this flush stores, marked once it is committed
         try:
             for table, width in self._BULK_TABLES:
                 rows = pending.get(table)
@@ -755,17 +765,35 @@ class DuckDBSQLiteBackend:
                     log_storage_error(error, component="_flush_rows", table=table,
                                       note="rows not written, up to", rows=len(lost))
                 if table in self._REPEATED_TABLES:
-                    with self._pending_lock:
-                        self._written_rows.update((table, *row) for row in unique if row not in lost)
+                    written.extend((table, *row) for row in unique if row not in lost)
             for history_id, state_id in active.items():
                 try:
                     con.execute("UPDATE analysis_histories SET active_state_id=? WHERE history_id=?",
                                 _p(state_id, history_id))
                 except Exception as e:
                     log_storage_error(e, component="_update_history_active_state", history_id=history_id)
-            _commit(con)
+            # The real commit, here: on the writer's session connection `commit()` does nothing until the task
+            # ends, and a commit that failed there would lose every row this flush took off the queue.
+            getattr(con, "_con", con).commit()
+        except Exception as e:
+            try:
+                getattr(con, "_con", con).rollback()
+            except Exception:
+                pass
+            # Queued again, in front, as one whole: the next flush (the next row queued, or `settle`) writes them.
+            # Nothing is submitted from here, so a commit that keeps failing does not spin.
+            log_storage_error(e, component="_flush_rows", note="the flush was not committed; its rows are queued again",
+                              rows=sum(len(r) for r in pending.values()))
+            with self._pending_lock:
+                if pending:
+                    self._pending_rows.insert(0, (pending, True))
+                for history_id, state_id in active.items():
+                    self._pending_active.setdefault(history_id, state_id)
+            return
         finally:
             con.close()
+        with self._pending_lock:
+            self._written_rows.update(written)
 
     def save_artifact_records_async(self, artifact, artifact_state, history_id) -> None:
         if artifact is not None:

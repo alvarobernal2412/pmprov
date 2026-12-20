@@ -142,7 +142,9 @@ def _nothing() -> None:
     """The task `DuckDBSQLiteBackend.settle` waits for. It needs no connection, so the writer opens none for it."""
 
 
-def _run_task(item) -> bool:
+def _run_task(item, finish=None) -> bool:
+    """Run one queued task. *finish(succeeded)* commits or rolls back its writes before its future resolves, so a
+    commit that fails fails the task. False when finishing failed: the session's connection is not used again."""
     future, function, args, kwargs = item
     if not future.set_running_or_notify_cancel():
         return True
@@ -150,9 +152,29 @@ def _run_task(item) -> bool:
         result = function(*args, **kwargs)
     except BaseException as exc:  # stored on the future, like ThreadPoolExecutor does
         future.set_exception(exc)
+        return _finish(finish, False)
+    if not _finish(finish, True, future):
         return False
     future.set_result(result)
     return True
+
+
+def _finish(finish, succeeded: bool, future: Optional[Future] = None) -> bool:
+    """Commit (or roll back) a task's writes; a failure is logged, and set on *future* when given."""
+    if finish is None:
+        return True
+    try:
+        finish(succeeded)
+        return True
+    except Exception as exc:
+        log_storage_error(exc, component="_writer_main", note="the task's writes could not be committed")
+        if future is not None:
+            future.set_exception(exc)
+        try:
+            finish(False)
+        except Exception:
+            pass
+        return False
 
 
 def _writer_main(tasks: "queue.SimpleQueue", backend_ref) -> None:
@@ -179,7 +201,8 @@ def _writer_main(tasks: "queue.SimpleQueue", backend_ref) -> None:
         began = time.monotonic()
         try:
             while True:
-                backend._after_task(_run_task(item))
+                if not _run_task(item, backend._after_task):
+                    break  # a commit failed: the next task gets a fresh connection
                 if _readers_waiting or time.monotonic() - began > _SESSION_SECONDS:
                     break
                 try:
@@ -190,7 +213,10 @@ def _writer_main(tasks: "queue.SimpleQueue", backend_ref) -> None:
                     stop = True
                     break
         finally:
-            backend._end_session()
+            try:
+                backend._end_session()
+            except Exception as exc:  # the writer must outlive a connection that does not close
+                log_storage_error(exc, component="_writer_main", note="closing the session failed")
             del backend
         if stop:
             return
@@ -213,6 +239,9 @@ class _WriteExecutor:
         # an idle writer exits when its backend is collected, and one with work left drains it at interpreter exit
         weakref.finalize(backend, self._tasks.put, _STOP)
         threading._register_atexit(self.shutdown)
+
+    def alive(self) -> bool:
+        return self._thread.is_alive()
 
     def submit(self, function, /, *args, **kwargs) -> Future:
         if self._closed:
@@ -407,7 +436,16 @@ class DuckDBSQLiteBackend:
             # that may be running was dequeued before the task submitted below, which therefore runs after it.
             with self._pending_lock:
                 queued = self._flush_queued
-            self._executor.submit(_nothing).result()
+            done = self._executor.submit(_nothing)
+            while True:
+                try:
+                    done.result(timeout=1.0)
+                    break
+                except TimeoutError:
+                    if not self._executor.alive():  # nothing will ever store what is queued
+                        log_storage_error(RuntimeError("the storage writer thread has stopped"),
+                                          component="settle", note="queued writes are not stored")
+                        return
             if not queued:
                 return
 

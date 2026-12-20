@@ -475,18 +475,8 @@ class DuckDBSQLiteBackend:
             # flag read afterwards cannot tell that the last flush is still writing. With none queued, the one
             # that may be running was dequeued before the task submitted below, which therefore runs after it.
             with self._pending_lock:
-                retry = bool(self._pending_rows or self._pending_active) and not self._flush_queued and not retried
-                if retry:  # rows of a flush that failed to commit, queued again with no flush to write them
-                    self._flush_queued = retried = True
                 queued = self._flush_queued
             try:
-                if retry:
-                    try:
-                        self._executor.submit(self._flush_rows)
-                    except RuntimeError:
-                        with self._pending_lock:  # no flush was queued for them: the flag must not say so
-                            self._flush_queued = False
-                        raise
                 done = self._executor.submit(_nothing)
             except RuntimeError:  # shut down meanwhile
                 return self._nothing_left()
@@ -499,7 +489,20 @@ class DuckDBSQLiteBackend:
                         log_storage_error(RuntimeError("the storage writer thread has stopped"),
                                           component="settle", note="queued writes are not stored")
                         return False
-            if not queued:
+            if queued:
+                continue
+            # Decided after waiting, so that it also sees the rows of a flush that was running when settle began.
+            with self._pending_lock:
+                retry = bool(self._pending_rows or self._pending_active) and not self._flush_queued and not retried
+                if retry:  # rows of a flush that failed to commit, queued again with no flush to write them
+                    self._flush_queued = retried = True
+            if not retry:
+                return self._nothing_left()
+            try:
+                self._executor.submit(self._flush_rows)
+            except RuntimeError:  # shut down meanwhile: no flush was queued for them, the flag must not say so
+                with self._pending_lock:
+                    self._flush_queued = False
                 return self._nothing_left()
 
     def _nothing_left(self) -> bool:

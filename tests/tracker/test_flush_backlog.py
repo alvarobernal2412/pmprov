@@ -2,6 +2,7 @@
 import threading
 import time
 
+import tracker.storage as storage_module
 from tracker.storage import DuckDBSQLiteBackend
 
 
@@ -247,8 +248,6 @@ def _no_connection(storage, monkeypatch, times):
 
 
 def test_rows_whose_flush_got_no_connection_stay_queued_and_settle_stores_them(tmp_path, monkeypatch):
-    import tracker.storage as storage_module
-
     storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
     logged, log = [], storage_module.log_storage_error
     monkeypatch.setattr(storage_module, "log_storage_error",
@@ -280,4 +279,61 @@ def test_rows_whose_flush_got_no_connection_are_stored_by_the_shutdown(tmp_path,
     assert left == [0]
 
     storage._executor.shutdown(wait=True)
+    assert _count(storage, "state_bindings") == 1
+
+
+class _CommitHeldThenFails:
+    """A commit (SQLite: commit(), DuckDB: COMMIT) that, while *state["fail"]*, waits at *state["at"]* until
+    *state["go"]* is set and then fails."""
+
+    def __init__(self, con, state):
+        self._con, self._state = con, state
+
+    def _hit(self):
+        if self._state["fail"]:
+            self._state["fail"] -= 1
+            self._state["at"].set()
+            self._state["go"].wait(10)
+            raise RuntimeError("database is locked")
+
+    def execute(self, sql, *args):
+        if sql.strip().upper() == "COMMIT":
+            self._hit()
+        return self._con.execute(sql, *args)
+
+    def commit(self):
+        if storage_module._BACKEND == "sqlite":
+            self._hit()
+        self._con.commit()
+
+    def __getattr__(self, name):
+        return getattr(self._con, name)
+
+
+def _held_commit(tmp_path, monkeypatch):
+    """A backend whose next flush holds its commit (see _CommitHeldThenFails), and that flush's row."""
+    storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    state = {"fail": 1, "at": threading.Event(), "go": threading.Event()}
+    begin = storage._begin_session
+
+    def begin_session():
+        begin()
+        storage._session_con = _CommitHeldThenFails(storage._session_con, state)
+
+    monkeypatch.setattr(storage, "_begin_session", begin_session)
+    storage._queue_rows("state_bindings", _bindings(1))
+    assert state["at"].wait(10)  # the flush took the row and is committing it
+    return storage, state
+
+
+def test_settle_called_while_the_flush_is_committing_asks_again_when_it_fails(tmp_path, monkeypatch):
+    storage, state = _held_commit(tmp_path, monkeypatch)
+    settling = []
+    thread = threading.Thread(target=lambda: settling.append(storage.settle()), daemon=True)
+    thread.start()
+    time.sleep(0.3)  # settle looks while the queue is empty and no flush is queued
+    state["go"].set()
+    thread.join(20)
+
+    assert settling == [True]
     assert _count(storage, "state_bindings") == 1

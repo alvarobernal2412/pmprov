@@ -1869,21 +1869,31 @@ class DuckDBSQLiteBackend:
             mapped = con.execute(
                 "SELECT 1 FROM state_artifacts WHERE artifact_id = ? LIMIT 1", _p(artifact_id)).fetchone()
             if mapped:
-                # Each version once, at the earliest state that lists it. The versions an older (0.12) state
-                # created have no mapping rows: their own rows count at their own state.
-                rows = con.execute(select + f"""
-                    FROM (SELECT artifact_state_id, MIN(first_seen) AS first_seen FROM (
-                              SELECT m.artifact_state_id, ms.timestamp AS first_seen
-                              FROM state_artifacts m JOIN analysis_states ms ON ms.state_id = m.state_id
-                              WHERE m.artifact_id = ?
-                              UNION ALL
-                              SELECT o.artifact_state_id, os.timestamp
-                              FROM artifact_states o JOIN analysis_states os ON os.state_id = o.analysis_state_id
-                              WHERE o.artifact_id = ? AND o.mime_type != '{self._ALIAS_MIME}') u
-                          GROUP BY artifact_state_id) v
+                # Each real version once, at the state that first lists it: the state that created it when its
+                # row carries that state's id (always so for the versions an older, 0.12, state created), else
+                # the earliest state whose mapping lists it (a tuple's later output, a change made through
+                # another name: their rows carry a fresh id).
+                rows = con.execute(f"""
+                    SELECT st.state_id, st.timestamp, s.func_name, s.raw_line,
+                           ast.content_ref, ast.size_bytes, ast.checksum,
+                           d.modification_type, d.rows_delta,
+                           d.columns_added, d.columns_removed
+                    FROM (SELECT o.artifact_state_id, COALESCE(own.state_id, f.state_id) AS state_id
+                          FROM artifact_states o
+                          LEFT JOIN analysis_states own ON own.state_id = o.analysis_state_id
+                          LEFT JOIN (SELECT m.artifact_state_id, m.state_id,
+                                            ROW_NUMBER() OVER (PARTITION BY m.artifact_state_id
+                                                               ORDER BY ms.timestamp) AS rn
+                                     FROM state_artifacts m JOIN analysis_states ms ON ms.state_id = m.state_id
+                                     WHERE m.artifact_id = ?) f
+                                 ON f.artifact_state_id = o.artifact_state_id AND f.rn = 1
+                          WHERE o.artifact_id = ? AND o.mime_type != '{self._ALIAS_MIME}') v
                     JOIN artifact_states ast ON ast.artifact_state_id = v.artifact_state_id
-                    JOIN analysis_states st ON st.state_id = ast.analysis_state_id
-                """ + joins + " ORDER BY v.first_seen", _p(artifact_id, artifact_id)).fetchall()
+                    JOIN analysis_states st ON st.state_id = v.state_id
+                    LEFT JOIN analysis_steps s ON s.output_state_id = st.state_id
+                    LEFT JOIN deltas d ON d.step_id = s.step_id
+                    ORDER BY st.timestamp
+                """, _p(artifact_id, artifact_id)).fetchall()
             else:
                 rows = con.execute(select + """
                     FROM artifact_states ast
@@ -2003,7 +2013,6 @@ class DuckDBSQLiteBackend:
         when it holds content, and the version a stand-in stands for (resolved as load_artifact does, without
         loading data) when it is one. Ids that are not stored are left out. One connection for the whole call.
         """
-        alias_mime = "application/x-pmprov-ui-alias+json"
         refs: dict[str, dict] = {}
         con = self._connect(read_only=True)
         try:

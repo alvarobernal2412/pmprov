@@ -130,6 +130,28 @@ def test_lifecycle_of_a_mapped_artifact_lists_each_version_once(rt):
     assert [c["func_name"] for c in chain] == ["make_a", "make_a2"]
 
 
+def test_lifecycle_lists_a_version_stored_with_a_fresh_id_at_the_state_that_first_lists_it(rt):
+    frame = pd.DataFrame({"v": [1]})
+    rt.trace_step(func=lambda: frame, func_name="make_a", raw_line="a = make_a()", args=[], kwargs={}, targets=["a"])
+    sa = rt._current_state_id
+
+    def mutate():
+        frame["z"] = 9
+
+    # The step targets nothing: the change is stored as a new version of a, whose row carries a fresh id.
+    rt.trace_step(func=mutate, func_name="mutate", raw_line="mutate()", args=[], kwargs={}, targets=[])
+    sm = rt._current_state_id
+    _plain(rt)
+    changed = rt.storage.load_state_artifact_map(sm)
+
+    chain = rt.storage.load_artifact_lifecycle(sa)
+
+    assert [c["state_id"] for c in chain] == [sa, sm]
+    assert [c["func_name"] for c in chain] == ["make_a", "mutate"]
+    assert len(changed) == 1
+    assert chain[1]["content_ref"] == rt.storage.load_artifact_path(next(iter(changed.values())))
+
+
 def test_the_visualisation_takes_the_states_own_artifact(rt):
     pytest.importorskip("networkx")
     pytest.importorskip("plotly")

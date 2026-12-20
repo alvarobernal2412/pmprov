@@ -1239,17 +1239,18 @@ class DuckDBSQLiteBackend:
                              history_id: Optional[str] = None) -> list[tuple[str, str, str]]:
         """(state_id, artifact_id, artifact_state_id) of what a state holds: the single place that decides
         between the two sources. A state with mapping rows is read from them, any other from its own
-        artifact rows. Give one state_id or a history_id (every state of it); one query per source."""
+        artifact rows (only those are fetched). Give one state_id or a history_id (every state of it); one
+        query per source."""
         mapped_where, params = self._scope(state_id, history_id, "state_id")
         mapped = con.execute(
             f"SELECT state_id, artifact_id, artifact_state_id FROM state_artifacts WHERE {mapped_where}",
             _p(*params)).fetchall()
-        has_map = {r[0] for r in mapped}
         where, params = self._scope(state_id, history_id, "analysis_state_id")
         own = con.execute(
-            f"SELECT analysis_state_id, artifact_id, artifact_state_id FROM artifact_states WHERE {where}",
+            f"SELECT analysis_state_id, artifact_id, artifact_state_id FROM artifact_states WHERE {where} "
+            "AND NOT EXISTS (SELECT 1 FROM state_artifacts m WHERE m.state_id = artifact_states.analysis_state_id)",
             _p(*params)).fetchall()
-        return mapped + [r for r in own if r[0] not in has_map]
+        return mapped + own
 
     def _own_versions(self, con, *, state_id: Optional[str] = None,
                       history_id: Optional[str] = None) -> dict[str, tuple]:

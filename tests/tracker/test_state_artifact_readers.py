@@ -83,6 +83,33 @@ def test_states_rich_gives_the_mapped_versions(old_rt):
     assert rich[sa]["artifact_state_ids"]  # an unmapped state keeps its rows
 
 
+def test_states_rich_reads_no_artifact_row_of_a_mapped_state(rt, monkeypatch):
+    """A history recorded with mapping rows is read from them: its own artifact rows are not fetched as well."""
+    _frame(rt, "a", [1])
+    _frame(rt, "b", [2])
+    _plain(rt)
+    before = rt.storage.load_states_rich(rt._history.history_id)
+    fetched, connect = [], rt.storage._connect
+
+    class Counting:
+        def __init__(self, con):
+            self._con = con
+
+        def execute(self, sql, *args):
+            rows = self._con.execute(sql, *args).fetchall()
+            fetched.append((sql, len(rows)))
+            return type("Rows", (), {"fetchall": lambda _self: rows})()
+
+        def __getattr__(self, name):
+            return getattr(self._con, name)
+
+    monkeypatch.setattr(rt.storage, "_connect", lambda read_only=False: Counting(connect(read_only)))
+    after = rt.storage.load_states_rich(rt._history.history_id)
+
+    assert after == before
+    assert [n for sql, n in fetched if "FROM artifact_states" in sql] == [0]
+
+
 def test_a_state_whose_mapping_was_never_stored_still_reads(rt):
     sa = _frame(rt, "a", [1])
     _frame(rt, "b", [2])

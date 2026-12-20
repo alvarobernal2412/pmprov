@@ -66,3 +66,22 @@ def test_a_statement_that_fails_in_the_transaction_still_gets_the_flush_written(
         assert con.execute("SELECT branch_id FROM analysis_states").fetchall() == [("other",)]
     finally:
         con.close()
+
+
+@duckdb_only
+def test_one_bad_row_in_the_transaction_is_not_logged_once_per_row(tmp_path, monkeypatch):
+    """The first failure ends the transaction's attempt; the rows are not each tried in the aborted transaction."""
+    storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    logged = []
+    log = storage_module.log_storage_error
+    monkeypatch.setattr(storage_module, "log_storage_error",
+                        lambda e, **ctx: logged.append(ctx.get("component")) or log(e, **ctx))
+    rows = [(f"as-{i}", "art", "s1", "m", "c", "ref", 1) for i in range(20)]
+    rows[7] = ("as-7", "art", "s1", None, "c", "ref", 1)  # mime_type is NOT NULL
+    with storage.queueing_step():
+        storage._queue_rows("analysis_states", [("s1", "h", "b", "step", "", "t")])
+        storage._queue_rows("artifact_states", rows)
+    storage.settle()
+
+    assert _count(storage, "artifact_states") == 19
+    assert len([c for c in logged if c.startswith("_insert_rows")]) <= 2  # the fallback's own attempts

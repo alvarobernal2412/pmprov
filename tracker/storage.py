@@ -138,6 +138,22 @@ _SESSION_SECONDS = 0.25
 _STOP = object()
 
 
+class _StrictWrites:
+    """A connection `_insert_rows` writes on without retrying row by row: the first statement that fails raises.
+
+    Inside a DuckDB transaction a failed statement aborts it, so every later statement fails as well; trying each
+    row then only logs an error per row before the flush is written again outside the transaction.
+    """
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, con) -> None:
+        object.__setattr__(self, "_inner", con)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 def _nothing() -> None:
     """The task `DuckDBSQLiteBackend.settle` waits for. It needs no connection, so the writer opens none for it."""
 
@@ -515,7 +531,8 @@ class DuckDBSQLiteBackend:
         """INSERT OR REPLACE *rows* with multi-row statements; a statement that fails is retried row by row.
 
         One bad row must not lose the others it was batched with, so a chunk that fails goes in again one row at
-        a time, the failures are logged and the first error is raised at the end.
+        a time, the failures are logged and the first error is raised at the end. On a `_StrictWrites` connection
+        (a DuckDB flush's transaction, which the failed statement aborted) the first error is raised at once.
         """
         if not rows:
             return
@@ -533,7 +550,8 @@ class DuckDBSQLiteBackend:
                 )
                 continue
             except Exception:
-                pass
+                if isinstance(con, _StrictWrites):
+                    raise
             for row in chunk:
                 try:
                     con.execute(f"INSERT OR REPLACE INTO {table} VALUES {marks}", _p(*row))
@@ -856,7 +874,7 @@ class DuckDBSQLiteBackend:
                         if not self._insert_new_rows(con, table, width, chunk):
                             raise RuntimeError(f"{table}: a queued row is stored already")
                     else:
-                        self._insert_rows(con, table, width, chunk)  # raises when a row was not written
+                        self._insert_rows(_StrictWrites(con), table, width, chunk)  # raises at the first failure
                     continue
                 for attempt in (1, 2):  # a chunk that failed goes in once more: a transient error may pass
                     try:

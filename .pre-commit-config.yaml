@@ -12,7 +12,10 @@ repos:
         # changed. CI (.github/workflows/ci.yml) always runs the full suite
         # regardless, so this only trades local-hook speed for scope, not
         # correctness -- nothing merges without the full suite passing there.
-        entry: uv run pytest --testmon
+        # The wrapper keeps the output of a failing run in
+        # .hook-pytest-last-failure.log (git-ignored), so a failure that
+        # passes on the retry can still be read.
+        entry: uv run python scripts/run_hook_tests.py
         pass_filenames: false
         stages: [pre-commit]
 

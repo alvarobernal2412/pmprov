@@ -36,6 +36,7 @@ pip-wheel-metadata/
 htmlcov/
 .tox/
 .testmondata*
+.hook-pytest-last-failure.log
 nosetests.xml
 coverage.xml
 *.cover

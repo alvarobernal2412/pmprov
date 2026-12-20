@@ -232,8 +232,9 @@ class _WriteExecutor:
     def __init__(self, backend) -> None:
         self._tasks: "queue.SimpleQueue" = queue.SimpleQueue()
         self._closed = False
+        self._backend = weakref.ref(backend)
         self._thread = threading.Thread(
-            target=_writer_main, args=(self._tasks, weakref.ref(backend)), name="provtrack-io_0"
+            target=_writer_main, args=(self._tasks, self._backend), name="provtrack-io_0"
         )
         self._thread.start()
         # an idle writer exits when its backend is collected, and one with work left drains it at interpreter exit
@@ -253,6 +254,14 @@ class _WriteExecutor:
     def shutdown(self, wait: bool = True) -> None:
         if not self._closed:
             self._closed = True
+            backend = self._backend()
+            if backend is not None:  # rows queued again after a failed commit, with no flush queued: a last one
+                with backend._pending_lock:
+                    last = bool(backend._pending_rows or backend._pending_active) and not backend._flush_queued
+                    backend._flush_queued = backend._flush_queued or last
+                if last:
+                    self._tasks.put((Future(), backend._flush_rows, (), {}))
+                del backend
             self._tasks.put(_STOP)
         if wait and self._thread is not threading.current_thread():
             self._thread.join()
@@ -745,25 +754,47 @@ class DuckDBSQLiteBackend:
     _FLUSH_ROWS = 4000
 
     def _flush_rows(self) -> None:
-        with self._pending_lock:
-            pending = self._take_rows()
-            active, self._pending_active = self._pending_active, {}
-            # With rows left the flag stays set: this flush submits the next one once its own rows are committed.
-            # Submitted before, the next one would take these rows again when their commit fails, and so on.
-            more = bool(self._pending_rows)
-            self._flush_queued = more
-        stored = False
+        failed: list = []  # (rows, active states) not committed: queued again, in front, when this flush ends
         try:
-            stored = (not pending and not active) or self._commit_flush(pending, active)
-        finally:
-            if more and stored:
-                self._executor.submit(self._flush_rows)
-            elif more:  # not committed: nothing is submitted, the next row queued (or `settle`) asks again
+            while True:
                 with self._pending_lock:
-                    self._flush_queued = False
+                    pending = self._take_rows()
+                    active, self._pending_active = self._pending_active, {}
+                    # With rows left the flag stays set: this flush submits the next one once its own rows are
+                    # committed. Submitted before, the next one would take these rows again when their commit
+                    # fails, and so on.
+                    more = bool(self._pending_rows)
+                    self._flush_queued = more
+                stored = False
+                try:
+                    stored = (not pending and not active) or self._commit_flush(pending, active)
+                finally:
+                    if more and not stored:
+                        with self._pending_lock:
+                            self._flush_queued = False
+                if not stored:
+                    failed.append((pending, active))
+                if not more:
+                    return
+                if not self._executor._closed:
+                    if not stored:  # nothing is submitted: the next row queued (or `settle`) asks again
+                        return
+                    try:
+                        self._executor.submit(self._flush_rows)
+                        return
+                    except RuntimeError:
+                        pass
+                # Shut down: a flush submitted now would never run, so the rest is written here. What fails is
+                # set aside until the end, so every part gets one attempt and the loop ends.
+        finally:
+            with self._pending_lock:
+                self._pending_rows[0:0] = [(pending, True) for pending, _ in failed if pending]
+                for _, active in failed:
+                    for history_id, state_id in active.items():
+                        self._pending_active.setdefault(history_id, state_id)
 
     def _commit_flush(self, pending: dict, active: dict) -> bool:
-        """Write one flush's rows and commit them. False when they were not: they are queued again, in front."""
+        """Write one flush's rows and commit them. False when they were not (logged): the caller queues them again."""
         con = self._connect()
         try:
             if _BACKEND == "duckdb":
@@ -795,11 +826,6 @@ class DuckDBSQLiteBackend:
             # Nothing is submitted for them (see _flush_rows), so a commit that keeps failing does not spin.
             log_storage_error(e, component="_flush_rows", note="the flush was not committed; its rows are queued again",
                               rows=sum(len(r) for r in pending.values()))
-            with self._pending_lock:
-                if pending:
-                    self._pending_rows.insert(0, (pending, True))
-                for history_id, state_id in active.items():
-                    self._pending_active.setdefault(history_id, state_id)
             return False
         finally:
             con.close()

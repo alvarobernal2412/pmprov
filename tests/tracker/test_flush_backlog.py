@@ -74,3 +74,43 @@ def test_a_backlog_whose_commit_keeps_failing_does_not_spin(tmp_path, monkeypatc
 
     assert _settles(storage)
     assert _count(storage, "state_bindings") == 2 * storage._FLUSH_ROWS + 1000
+
+
+def _shut_down_behind(storage, gate, seconds=20) -> bool:
+    """Shut the writer down while it is held at *gate*, then let it go; True when it ended in time."""
+    storage._executor.shutdown(wait=False)
+    gate.set()
+    storage._executor._thread.join(seconds)
+    return not storage._executor._thread.is_alive()
+
+
+def test_a_shutdown_stores_a_backlog_larger_than_one_flush(tmp_path, monkeypatch):
+    storage, _failing = _storage(tmp_path, monkeypatch)
+    gate = threading.Event()
+    storage._executor.submit(gate.wait)
+    storage._queue_rows("state_bindings", _bindings(2 * storage._FLUSH_ROWS + 1000))
+
+    assert _shut_down_behind(storage, gate)
+    assert _count(storage, "state_bindings") == 2 * storage._FLUSH_ROWS + 1000
+
+
+def test_rows_queued_again_after_a_failed_commit_get_a_last_flush_at_shutdown(tmp_path, monkeypatch):
+    storage, failing = _storage(tmp_path, monkeypatch)
+    failing[0] = True
+    storage._queue_rows("state_bindings", _bindings(10))
+    assert _settles(storage)
+    failing[0] = False
+
+    storage._executor.shutdown(wait=True)
+    assert _count(storage, "state_bindings") == 10
+
+
+def test_a_shutdown_whose_commits_keep_failing_ends(tmp_path, monkeypatch):
+    storage, failing = _storage(tmp_path, monkeypatch)
+    gate = threading.Event()
+    storage._executor.submit(gate.wait)
+    failing[0] = True
+    storage._queue_rows("state_bindings", _bindings(2 * storage._FLUSH_ROWS + 1000))
+
+    assert _shut_down_behind(storage, gate)
+    assert _count(storage, "state_bindings") == 0

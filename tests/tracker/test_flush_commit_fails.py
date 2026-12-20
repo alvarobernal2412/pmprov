@@ -1,4 +1,7 @@
-"""A flush whose commit fails loses nothing: its rows are queued again, and the next flush (or settle) stores them."""
+"""A flush whose commit fails loses nothing: its rows are queued again, and the next flush (or settle) stores them.
+
+SQLite: the commit of the writer's session connection fails; DuckDB: the COMMIT statement of the flush's transaction.
+"""
 import threading
 
 import pandas as pd
@@ -81,6 +84,60 @@ def test_a_step_whose_commit_fails_once_is_stored_in_full(tmp_path, monkeypatch)
 @sqlite_only
 def test_a_commit_that_keeps_failing_does_not_hang_settle_and_is_stored_later(tmp_path, monkeypatch):
     rt, left = _tracker(tmp_path, monkeypatch, failures=10**6)
+    rt.trace_step(func=lambda: pd.DataFrame({"v": [1]}), func_name="make_a", raw_line="a = make_a()",
+                  args=[], kwargs={}, targets=["a"])
+    state = rt._current_state_id
+
+    assert _settles(rt.storage)
+    assert _stored(rt.storage, "analysis_states", "state_id", state) == 0
+    left[0] = 0  # the database works again
+    assert _settles(rt.storage)
+    assert _stored(rt.storage, "state_artifacts", "state_id", state) == 1
+
+
+duckdb_only = pytest.mark.skipif(storage_module._BACKEND != "duckdb", reason="the COMMIT statement is DuckDB's")
+
+
+class _CommitStatementFails:
+    """A connection whose COMMIT statement (the end of a DuckDB flush's transaction) fails while *failing[0]*."""
+
+    def __init__(self, con, failing):
+        self._con, self._failing = con, failing
+
+    def execute(self, sql, *args):
+        if self._failing[0] and sql.strip().upper() == "COMMIT":
+            self._failing[0] -= 1
+            raise storage_module._duckdb.IOException("the disk is full")
+        return self._con.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._con, name)
+
+
+def _duckdb_tracker(tmp_path, monkeypatch, failures):
+    rt = RuntimeTracker(DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a"), "s1")
+    rt.storage.settle()
+    connect, left = rt.storage._connect, [failures]
+    monkeypatch.setattr(rt.storage, "_connect", lambda read_only=False: _CommitStatementFails(connect(read_only), left))
+    return rt, left
+
+
+@duckdb_only
+def test_a_step_whose_duckdb_commit_fails_once_is_stored_in_full(tmp_path, monkeypatch):
+    rt, _left = _duckdb_tracker(tmp_path, monkeypatch, failures=1)
+    rt.trace_step(func=lambda: pd.DataFrame({"v": [1]}), func_name="make_a", raw_line="a = make_a()",
+                  args=[], kwargs={}, targets=["a"])
+    state = rt._current_state_id
+    assert _settles(rt.storage)
+
+    assert _stored(rt.storage, "analysis_states", "state_id", state) == 1
+    assert _stored(rt.storage, "state_artifacts", "state_id", state) == 1
+    assert _stored(rt.storage, "operations", "name", "make_a") == 1
+
+
+@duckdb_only
+def test_a_duckdb_commit_that_keeps_failing_does_not_hang_settle_and_is_stored_later(tmp_path, monkeypatch):
+    rt, left = _duckdb_tracker(tmp_path, monkeypatch, failures=10**6)
     rt.trace_step(func=lambda: pd.DataFrame({"v": [1]}), func_name="make_a", raw_line="a = make_a()",
                   args=[], kwargs={}, targets=["a"])
     state = rt._current_state_id

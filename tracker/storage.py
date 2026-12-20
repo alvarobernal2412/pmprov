@@ -747,7 +747,7 @@ class DuckDBSQLiteBackend:
             if self._flush_queued:
                 return
             self._flush_queued = True
-        self._executor.submit(self._flush_rows)
+        self._submit_flush()
 
     @contextmanager
     def queueing_step(self):
@@ -776,7 +776,17 @@ class DuckDBSQLiteBackend:
                     submit = not self._flush_queued
                     self._flush_queued = True
             if submit:
-                self._executor.submit(self._flush_rows)
+                self._submit_flush()
+
+    def _submit_flush(self) -> None:
+        """Submit the flush the flag now says is queued. Refused after the shutdown: the flag is cleared again (the
+        rows stay queued, and `settle` reports them) and the RuntimeError raised."""
+        try:
+            self._executor.submit(self._flush_rows)
+        except RuntimeError:
+            with self._pending_lock:
+                self._flush_queued = False
+            raise
 
     def _take_rows(self) -> dict[str, list]:
         """The rows the next flush writes, taken off the queue: at most _FLUSH_ROWS per table, but never a part of
@@ -1013,7 +1023,7 @@ class DuckDBSQLiteBackend:
             if self._flush_queued:
                 return
             self._flush_queued = True
-        self._executor.submit(self._flush_rows)
+        self._submit_flush()
 
     def save_pipeline_sync(self, pipeline_id: str, history_id: str, name: str) -> None:
         self._executor.submit(self._write_pipeline, pipeline_id, history_id, name).result()

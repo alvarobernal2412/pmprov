@@ -2,6 +2,8 @@
 import threading
 import time
 
+import pytest
+
 import tracker.storage as storage_module
 from tracker.storage import DuckDBSQLiteBackend
 
@@ -402,3 +404,23 @@ def test_a_flush_not_stored_at_shutdown_does_not_say_it_is_queued_again(tmp_path
     assert len(flush_notes) == 2
     assert "queued again" in flush_notes[0] and "queued again" not in flush_notes[1]
     assert _count(storage, "state_bindings") == 0
+
+
+@pytest.mark.parametrize("queue_a_write", [
+    lambda storage: storage._queue_rows("state_bindings", _bindings(1)),
+    lambda storage: storage.update_history_active_state_async("h", "s1"),
+    lambda storage: _queue_a_step(storage),
+], ids=["rows", "active state", "step"])
+def test_a_write_queued_after_the_shutdown_is_reported_unstored(tmp_path, queue_a_write):
+    storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    storage._executor.shutdown(wait=True)
+    with pytest.raises(RuntimeError):
+        queue_a_write(storage)
+
+    assert storage._flush_queued is False
+    assert storage.settle() is False
+
+
+def _queue_a_step(storage):
+    with storage.queueing_step():
+        storage._queue_rows("state_bindings", _bindings(1))

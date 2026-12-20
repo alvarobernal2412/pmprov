@@ -156,25 +156,26 @@ def _trace_ui_step(
     )
     raw_line = f"# UI interaction: {widget_type}" + (f" [{widget_label}]" if widget_label else "") + f" -> {changed}"
 
-    self.storage.save_state_async(output_state)
-    self.storage.save_step_async(step, func_name, raw_line, fp, self._history.history_id)
-    self.storage.save_operation_async(operation, op_type, step_cat)
-    if param_values:
-        self.storage.save_param_values_async(param_values)
-    # No real data delta for a UI interaction — recorded so readers of the
-    # deltas table (e.g. visualizations.py) see an explicit marker rather
-    # than a missing row that looks like an omission.
-    self.storage.save_delta_async({"kind": "ui_interaction"}, step_id)
-    if artifact_path:
-        artifact_state_obj = artifact_records.get("artifact_state_obj")
-        if artifact_state_obj:
-            self.storage.save_artifact_records_async(
-                artifact_records.get("artifact_obj"), artifact_state_obj, self._history.history_id
-            )
-    # Every state maps each artifact it holds to its version (the alias above stands for df's own).
-    self.storage.save_state_artifacts_async(output_state_id, self._state_mapping())
-    # A UI interaction rebinds no variable: the state keeps the current bindings.
-    self.storage.save_state_bindings_async(output_state_id, self._bindings)
+    with self._queueing_step():  # the step's rows go to the database together
+        self.storage.save_state_async(output_state)
+        self.storage.save_step_async(step, func_name, raw_line, fp, self._history.history_id)
+        self.storage.save_operation_async(operation, op_type, step_cat)
+        if param_values:
+            self.storage.save_param_values_async(param_values)
+        # No real data delta for a UI interaction — recorded so readers of the
+        # deltas table (e.g. visualizations.py) see an explicit marker rather
+        # than a missing row that looks like an omission.
+        self.storage.save_delta_async({"kind": "ui_interaction"}, step_id)
+        if artifact_path:
+            artifact_state_obj = artifact_records.get("artifact_state_obj")
+            if artifact_state_obj:
+                self.storage.save_artifact_records_async(
+                    artifact_records.get("artifact_obj"), artifact_state_obj, self._history.history_id
+                )
+        # Every state maps each artifact it holds to its version (the alias above stands for df's own).
+        self.storage.save_state_artifacts_async(output_state_id, self._state_mapping())
+        # A UI interaction rebinds no variable: the state keeps the current bindings.
+        self.storage.save_state_bindings_async(output_state_id, self._bindings)
 
     self._cell_executions.setdefault(func_name, []).append({
         "input_state_id": input_state_id,

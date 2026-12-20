@@ -319,8 +319,12 @@ class DuckDBSQLiteBackend:
         self._session_thread: int | None = None
         # The connection a thread's reads share while it is inside `reading()`, by thread id.
         self._reading: dict[int, Any] = {}
-        # Rows waiting to be written together, per table (see _queue_rows).
-        self._pending_rows: dict[str, list] = {}
+        # Rows waiting to be written, in the order queued: (rows per table, whole). A step's rows are one whole
+        # entry that a flush never splits (see queueing_step); other rows may be written in parts.
+        self._pending_rows: list[tuple[dict[str, list], bool]] = []
+        # Rows of the step being queued (see queueing_step), and how many steps are open.
+        self._step_rows: dict[str, list] = {}
+        self._steps_open = 0
         self._pending_lock = threading.Lock()
         self._flush_queued = False
         # The active state last asked for per history, waiting to be written with those rows.
@@ -609,26 +613,77 @@ class DuckDBSQLiteBackend:
                 rows = [row for row in rows if (table, *row) not in self._written_rows]
                 if not rows:
                     return
-            self._pending_rows.setdefault(table, []).extend(rows)
+            if self._steps_open:
+                self._step_rows.setdefault(table, []).extend(rows)
+                return
+            if self._pending_rows and not self._pending_rows[-1][1]:
+                self._pending_rows[-1][0].setdefault(table, []).extend(rows)
+            else:
+                self._pending_rows.append(({table: list(rows)}, False))
             if self._flush_queued:
                 return
             self._flush_queued = True
         self._executor.submit(self._flush_rows)
 
-    # A flush writes at most this many rows per table, so one task stays short enough for a read waiting for
-    # the connection to get its turn; what is left is written by the next flush. As one table (see
-    # _insert_table) 4000 rows take DuckDB about 50 ms; smaller batches cost about 15 ms each whatever their size.
+    @contextmanager
+    def queueing_step(self):
+        """The rows queued inside the block (by any thread) are written by one flush, all or none of them.
+
+        A step queues its state, its step, its artifact versions and its mapping rows one call at a time; a
+        flush in between would store the state without its mapping, which a reader before `settle()` then reads
+        through its own rows. Nothing queued inside the block is flushed before the block ends.
+        """
+        with self._pending_lock:
+            self._steps_open += 1
+        try:
+            yield
+        finally:
+            submit = False
+            with self._pending_lock:
+                self._steps_open -= 1
+                if not self._steps_open and self._step_rows:
+                    self._pending_rows.append((self._step_rows, True))
+                    self._step_rows = {}
+                    submit = not self._flush_queued
+                    self._flush_queued = True
+            if submit:
+                self._executor.submit(self._flush_rows)
+
+    def _take_rows(self) -> dict[str, list]:
+        """The rows the next flush writes, taken off the queue: at most _FLUSH_ROWS per table, but never a part of
+        a step's rows (a step larger than that is taken whole, alone). Called with _pending_lock held."""
+        taken: dict[str, list] = {}
+        while self._pending_rows:
+            rows, whole = self._pending_rows[0]
+            if whole:
+                if taken and any(len(taken.get(t, ())) + len(r) > self._FLUSH_ROWS for t, r in rows.items()):
+                    break
+                for table, part in rows.items():
+                    taken.setdefault(table, []).extend(part)
+                self._pending_rows.pop(0)
+                continue
+            for table in list(rows):
+                room = max(self._FLUSH_ROWS - len(taken.get(table, ())), 0)
+                if room:
+                    taken.setdefault(table, []).extend(rows[table][:room])
+                if rows[table][room:]:
+                    rows[table] = rows[table][room:]
+                else:
+                    del rows[table]
+            if rows:
+                break
+            self._pending_rows.pop(0)
+        return taken
+
+    # A flush writes at most this many rows per table (a step's rows excepted, see _take_rows), so one task stays
+    # short enough for a read waiting for the connection to get its turn; what is left is written by the next
+    # flush. As one table (see _insert_table) 4000 rows take DuckDB about 50 ms; smaller batches cost about 15 ms
+    # each whatever their size.
     _FLUSH_ROWS = 4000
 
     def _flush_rows(self) -> None:
         with self._pending_lock:
-            pending: dict[str, list] = {}
-            for table, rows in list(self._pending_rows.items()):
-                pending[table], rest = rows[:self._FLUSH_ROWS], rows[self._FLUSH_ROWS:]
-                if rest:
-                    self._pending_rows[table] = rest
-                else:
-                    del self._pending_rows[table]
+            pending = self._take_rows()
             active, self._pending_active = self._pending_active, {}
             more = bool(self._pending_rows)
             self._flush_queued = more

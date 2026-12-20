@@ -949,52 +949,53 @@ class RuntimeTracker:
             produced_by_step_id=step_id,
             derived_from_state_id=input_state_id,
         )
-        self.storage.save_state_async(output_state)
-        self.storage.save_step_async(step, func_name, raw_line, fp, self._history.history_id)
-        self.storage.save_operation_async(operation, op_type, step_cat)
-        if param_values:
-            self.storage.save_param_values_async(param_values)
-        if delta:
-            self.storage.save_delta_async(delta, step_id)
-        touched: set[str] = set()
-        persisted_names: set[str] = set()
-        stored_now: dict[int, str] = {}  # id(object) -> artifact_state_id stored or bound in this step
-        if alias_of is not None:
-            # df2 = df: bind the new name to the version the object already has.
-            alias_name, alias_obj = outputs[0]
-            self._bindings[alias_name] = alias_of
-            persisted_names.add(alias_name)
-            stored_now[id(alias_obj)] = alias_of
-            self._track(alias_name, alias_obj)
-        # Labels of a no-target output loaded by resume/checkout belong to that state only.
-        self._drop_transient_labels()
-        try:
-            for out_name, records in persisted:
-                artifact_state_obj = records["artifact_state_obj"]
-                self.storage.save_artifact_records_async(
-                    records.get("artifact_obj"), artifact_state_obj, self._history.history_id
-                )
-                touched.add(artifact_state_obj.artifact_id)
-                label = out_name or _generated_label(records["label"], artifact_state_obj.artifact_id)
-                if not out_name:
-                    self._transient_labels.add(label)
-                self._bindings[label] = artifact_state_obj.artifact_state_id
-                persisted_names.add(label)
-                stored_now[id(records["obj"])] = artifact_state_obj.artifact_state_id
-                self._track(label, records["obj"])
-            # A name rebound to something that was not stored must not keep
-            # pointing at its previous value.
-            for out_name, _ in outputs:
-                if out_name and out_name not in persisted_names:
-                    self._bindings.pop(out_name, None)
-                    self._tracked.pop(out_name, None)
-            self._refresh_tracked(output_state_id, input_state_id, func_name, persisted_names, stored_now, touched)
-            # Every state maps each artifact it holds to its version; nothing is written for untouched ones.
-            self.storage.save_state_artifacts_async(output_state_id, self._state_mapping())
-            self.storage.save_state_bindings_async(output_state_id, self._bindings)
-        finally:
-            # An output no variable holds is listed at its own state only.
+        with self._queueing_step():  # the step's rows go to the database together
+            self.storage.save_state_async(output_state)
+            self.storage.save_step_async(step, func_name, raw_line, fp, self._history.history_id)
+            self.storage.save_operation_async(operation, op_type, step_cat)
+            if param_values:
+                self.storage.save_param_values_async(param_values)
+            if delta:
+                self.storage.save_delta_async(delta, step_id)
+            touched: set[str] = set()
+            persisted_names: set[str] = set()
+            stored_now: dict[int, str] = {}  # id(object) -> artifact_state_id stored or bound in this step
+            if alias_of is not None:
+                # df2 = df: bind the new name to the version the object already has.
+                alias_name, alias_obj = outputs[0]
+                self._bindings[alias_name] = alias_of
+                persisted_names.add(alias_name)
+                stored_now[id(alias_obj)] = alias_of
+                self._track(alias_name, alias_obj)
+            # Labels of a no-target output loaded by resume/checkout belong to that state only.
             self._drop_transient_labels()
+            try:
+                for out_name, records in persisted:
+                    artifact_state_obj = records["artifact_state_obj"]
+                    self.storage.save_artifact_records_async(
+                        records.get("artifact_obj"), artifact_state_obj, self._history.history_id
+                    )
+                    touched.add(artifact_state_obj.artifact_id)
+                    label = out_name or _generated_label(records["label"], artifact_state_obj.artifact_id)
+                    if not out_name:
+                        self._transient_labels.add(label)
+                    self._bindings[label] = artifact_state_obj.artifact_state_id
+                    persisted_names.add(label)
+                    stored_now[id(records["obj"])] = artifact_state_obj.artifact_state_id
+                    self._track(label, records["obj"])
+                # A name rebound to something that was not stored must not keep
+                # pointing at its previous value.
+                for out_name, _ in outputs:
+                    if out_name and out_name not in persisted_names:
+                        self._bindings.pop(out_name, None)
+                        self._tracked.pop(out_name, None)
+                self._refresh_tracked(output_state_id, input_state_id, func_name, persisted_names, stored_now, touched)
+                # Every state maps each artifact it holds to its version; nothing is written for untouched ones.
+                self.storage.save_state_artifacts_async(output_state_id, self._state_mapping())
+                self.storage.save_state_bindings_async(output_state_id, self._bindings)
+            finally:
+                # An output no variable holds is listed at its own state only.
+                self._drop_transient_labels()
 
         # Record this execution for future divergence checks on this func.
         self._cell_executions.setdefault(func_name, []).append({
@@ -1064,6 +1065,9 @@ class RuntimeTracker:
             Optional label to use IF a branch ends up being created by the
             next step. Ignored if that step doesn't diverge from anything.
         """
+        settle = getattr(self.storage, "settle", None)
+        if settle is not None:  # a state recorded a moment ago may still be queued
+            settle()
         branch_id = self.storage.load_state_branch_id(state_id)
         if branch_id is None:
             raise ValueError(f"checkout: unknown state_id {state_id!r}")
@@ -1230,6 +1234,11 @@ class RuntimeTracker:
         )
         self._operation_cache[func_name] = (operation, op_type, step_cat)
         return operation, op_type, step_cat
+
+    def _queueing_step(self):
+        """The storage's block that writes a step's rows together, when it has one."""
+        queueing = getattr(self.storage, "queueing_step", None)
+        return queueing() if queueing is not None else contextlib.nullcontext()
 
     def _lookup_artifact_state(self, obj: Any) -> Optional[str]:
         """artifact_state_id last recorded for *obj* itself (not for a dead object that had its id)."""

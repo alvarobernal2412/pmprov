@@ -45,3 +45,27 @@ def test_settle_returns_when_the_writer_has_stopped(tmp_path):
     storage.save_state_bindings_async("s1", {"x": "v1"})
 
     assert _settles(storage)
+
+
+def test_settle_inside_a_reading_block_returns(tmp_path):
+    """On DuckDB the block holds the lock the writer needs: waiting there would never end."""
+    storage = _backend(tmp_path)
+    storage.save_state_bindings_async("s1", {"x": "v1"})
+
+    def settle_while_reading():
+        with storage.reading():
+            storage.settle()
+
+    thread = threading.Thread(target=settle_while_reading, daemon=True)
+    thread.start()
+    thread.join(10)
+    assert not thread.is_alive()
+    assert _settles(storage)
+
+
+def test_settle_on_the_writer_thread_returns(tmp_path):
+    storage = _backend(tmp_path)
+    storage.save_state_bindings_async("s1", {"x": "v1"})
+
+    storage._executor.submit(storage.settle).result(timeout=10)
+    assert _settles(storage)

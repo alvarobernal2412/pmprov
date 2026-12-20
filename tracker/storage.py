@@ -433,6 +433,12 @@ class DuckDBSQLiteBackend:
         Rows queued again by a flush whose commit failed wait for the next flush: `settle` asks for one, once per
         call, so a commit that keeps failing makes it return (the failure is logged) rather than wait forever.
         """
+        me = threading.get_ident()
+        if (_BACKEND == "duckdb" and me in self._reading) or me == self._executor._thread.ident:
+            # the writer needs the lock this block holds, or is the caller itself: waiting would never end
+            log_storage_error(RuntimeError("settle() inside reading() or on the writer thread"),
+                              component="settle", note="returned without waiting")
+            return
         retried = False
         while True:
             # Read before waiting: a flush clears the flag when it starts, not when it has stored its rows, so a

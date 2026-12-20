@@ -921,7 +921,9 @@ class DuckDBSQLiteBackend:
                     for artifact_id, version, mime_type, content_ref in con.execute(
                             "SELECT artifact_id, artifact_state_id, mime_type, content_ref FROM artifact_states "
                             "WHERE analysis_state_id = ? ORDER BY artifact_state_id", _p(orig_output_state_id)).fetchall():
-                        held.append((artifact_id, self._real_version_on(con, version, artifact_id, mime_type, content_ref)))
+                        real = self._real_version_on(con, version, artifact_id, mime_type, content_ref)
+                        if real is not None:  # a broken stand-in holds no content: nothing to copy
+                            held.append((artifact_id, real))
                 state_copies[orig_output_state_id] = new_output_state_id
                 for orig_artifact_id, orig_version in held:
                     # an artifact and a version are copied once, however many states list them
@@ -1076,6 +1078,8 @@ class DuckDBSQLiteBackend:
                 "SELECT mime_type, content_ref, artifact_id FROM artifact_states WHERE artifact_state_id = ?",
                 _p(artifact_state_id),
             ).fetchone()
+            target = (self._alias_target(con, artifact_state_id, row[2], row[1])
+                      if row and row[1] and row[0] == self._ALIAS_MIME else None)
         finally:
             con.close()
 
@@ -1130,15 +1134,8 @@ class DuckDBSQLiteBackend:
                 log_storage_error(e, component="load_artifact", artifact_state_id=artifact_state_id)
                 return None
 
-        if mime_type == "application/x-pmprov-ui-alias+json":
+        if mime_type == self._ALIAS_MIME:  # a stand-in: the content of the version it stands for (see _alias_target)
             try:
-                with open(content_ref, "r", encoding="utf-8") as f:
-                    alias_data = json.load(f)
-                if "links" in alias_data:  # one file for all the artifacts a step left untouched
-                    target = alias_data["links"].get(artifact_id)
-                else:  # one target: a UI-interaction step's alias, or a link file written before 0.12
-                    target = self._single_alias_target(artifact_state_id, artifact_id,
-                                                       alias_data["parent_artifact_state_id"])
                 if not target or target == artifact_state_id:
                     return None
                 return self.load_artifact(target)
@@ -1153,26 +1150,18 @@ class DuckDBSQLiteBackend:
             "Add a handler here when support for this type is introduced."
         )
 
-    def _single_alias_target(self, artifact_state_id: str, artifact_id: str, written: str) -> str:
-        """The artifact state an alias file with one target stands for.
+    @staticmethod
+    def _single_alias_target_on(con, artifact_state_id: str, artifact_id: str, written: str) -> Optional[str]:
+        """The artifact state an alias file with one target stands for (None when there is none).
 
         Before 0.12 a step wrote the links of all the artifacts it left untouched to one file name, each over the
         one before, so the file kept the target of the last link only and every other link of that step (and a
         UI-interaction step's own alias) read back as that artifact. An alias always stands for a state of its
         own artifact, so a written target of another artifact (or one that is not stored) is such an overwritten
-        one. The link is then read from the rows: the last state of this artifact that holds content, recorded no later than the alias's
-        own state. Nothing stored is changed. Without such a state the written target is returned, as before.
+        one. The link is then read from the rows: the last state of this artifact that holds content, recorded no
+        later than the alias's own state. Nothing stored is changed. Without such a state there is no target: the
+        written one belongs to another artifact or is gone.
         """
-        with self.reading():
-            con = self._connect(read_only=True)
-            try:
-                return self._single_alias_target_on(con, artifact_state_id, artifact_id, written)
-            finally:
-                con.close()
-
-    @staticmethod
-    def _single_alias_target_on(con, artifact_state_id: str, artifact_id: str, written: str) -> str:
-        """_single_alias_target on a connection the caller holds."""
         row = con.execute(
             "SELECT artifact_id FROM artifact_states WHERE artifact_state_id = ?", _p(written),
         ).fetchone()
@@ -1193,7 +1182,7 @@ class DuckDBSQLiteBackend:
             """,
             _p(artifact_state_id),
         ).fetchone()
-        return found[0] if found else written
+        return found[0] if found else None
 
     def load_artifact_by_path(self, path: str) -> Any:
         """Load an artifact directly from its file path (Parquet, Plotly JSON, or filter JSON)."""
@@ -2102,7 +2091,8 @@ class DuckDBSQLiteBackend:
 
         {id: {"artifact_id", "artifact_type", "real_artifact_state_id"}}. The real version is the id itself
         when it holds content, and the version a stand-in stands for (resolved as load_artifact does, without
-        loading data) when it is one. Ids that are not stored are left out. One connection for the whole call.
+        loading data) when it is one. Ids that are not stored are left out, and so is a broken stand-in (it stands
+        for no content; load_artifact gives None for it). One connection for the whole call.
         """
         refs: dict[str, dict] = {}
         con = self._connect(read_only=True)
@@ -2116,6 +2106,8 @@ class DuckDBSQLiteBackend:
                     continue
                 artifact_id, artifact_type, mime_type, content_ref = row
                 real = self._real_version_on(con, artifact_state_id, artifact_id, mime_type, content_ref)
+                if real is None:
+                    continue
                 refs[artifact_state_id] = {"artifact_id": artifact_id, "artifact_type": artifact_type,
                                            "real_artifact_state_id": real}
         finally:
@@ -2136,24 +2128,29 @@ class DuckDBSQLiteBackend:
             con.close()
         return mimes
 
-    def _real_version_on(self, con, artifact_state_id: str, artifact_id: str, mime_type: str, content_ref: str) -> str:
-        """The version that holds the content a stored version stands for: itself, or what its stand-ins lead to."""
+    def _real_version_on(self, con, artifact_state_id: str, artifact_id: str, mime_type: str,
+                         content_ref: str) -> Optional[str]:
+        """The version that holds the content a stored version stands for: itself, or what its stand-ins lead to.
+        None for a broken stand-in (its target is gone, or the chain loops): it stands for no content."""
         real, seen = artifact_state_id, {artifact_state_id}
         while mime_type == self._ALIAS_MIME:
             target = self._alias_target(con, real, artifact_id, content_ref)
             if not target or target in seen:
-                break
+                return None
             nxt = con.execute(
                 "SELECT mime_type, content_ref FROM artifact_states WHERE artifact_state_id = ?",
                 _p(target)).fetchone()
             if nxt is None:
-                break
+                return None
             real, (mime_type, content_ref) = target, nxt
             seen.add(target)
         return real
 
     def _alias_target(self, con, artifact_state_id: str, artifact_id: str, content_ref: str) -> Optional[str]:
-        """The artifact state a stand-in's file points at (None when it cannot be read)."""
+        """The artifact state a stand-in's file points at (None when it cannot be read): the single place that
+        reads a stand-in's file, for load_artifact and the readers that resolve stand-ins without loading data.
+        A ``links`` file holds the targets of all the artifacts a step left untouched (0.12); any other names
+        one target (a UI-interaction step's alias, or a link file written before 0.12)."""
         try:
             with open(content_ref, "r", encoding="utf-8") as f:
                 alias_data = json.load(f)
@@ -2162,7 +2159,7 @@ class DuckDBSQLiteBackend:
             return self._single_alias_target_on(con, artifact_state_id, artifact_id,
                                                 alias_data["parent_artifact_state_id"])
         except Exception as e:
-            log_storage_error(e, component="load_artifact_refs", artifact_state_id=artifact_state_id)
+            log_storage_error(e, component="_alias_target", artifact_state_id=artifact_state_id)
             return None
 
     def load_pipeline_by_name(self, name: str) -> Optional[str]:

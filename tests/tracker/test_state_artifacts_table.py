@@ -114,3 +114,47 @@ def test_refs_of_real_single_target_stand_in_and_missing_use_one_connection(rt, 
     refs = rt.storage.load_artifact_refs([real["artifact_state_id"], standin, "missing"])
 
     assert refs[standin]["real_artifact_state_id"] == real["artifact_state_id"] and len(calls) == 1
+
+
+def _ui_stand_in(rt):
+    """a, then a UI step on it: (real version of a, the UI step's stand-in, its alias file)."""
+    frame = pd.DataFrame({"v": [1]})
+    rt.trace_step(func=lambda: frame, func_name="make_a", raw_line="a = make_a()", args=[], kwargs={}, targets=["a"])
+    rt.storage.settle()
+    (real,) = rt.storage.load_state_artifacts(rt._current_state_id)
+    rt.trace_ui_step(widget_type="slider", changed={"v": 1}, df=frame)
+    rt.storage.settle()
+    standin = _stand_in_of(rt, rt._current_state_id)
+    return real["artifact_state_id"], standin, rt.storage.load_artifact_path(standin)
+
+
+def _delete_version(rt, version):
+    con = rt.storage._connect()
+    try:
+        con.execute("DELETE FROM artifact_states WHERE artifact_state_id = ?", [version])
+        _commit(con)
+    finally:
+        con.close()
+
+
+def test_a_stand_in_whose_version_is_gone_is_not_reported_as_a_real_version(rt):
+    real, standin, _path = _ui_stand_in(rt)
+    _delete_version(rt, real)
+
+    assert standin not in rt.storage.load_artifact_refs([standin])
+    assert rt.storage.load_artifact(standin) is None
+
+
+def test_a_stand_in_never_resolves_to_another_artifacts_version(rt):
+    """A single-target file naming another artifact (an overwritten pre-0.12 link) and no content of its own."""
+    real, standin, path = _ui_stand_in(rt)
+    rt.trace_step(func=lambda: pd.DataFrame({"w": [9]}), func_name="make_b", raw_line="b = make_b()",
+                  args=[], kwargs={}, targets=["b"])
+    rt.storage.settle()
+    other = rt._bindings["b"]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write('{"parent_artifact_state_id": "%s"}' % other)
+    _delete_version(rt, real)
+
+    assert standin not in rt.storage.load_artifact_refs([standin])
+    assert rt.storage.load_artifact(standin) is None

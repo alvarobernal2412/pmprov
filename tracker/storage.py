@@ -217,8 +217,8 @@ def _writer_main(tasks: "queue.SimpleQueue", backend_ref) -> None:
         began = time.monotonic()
         try:
             while True:
-                if not _run_task(item, backend._after_task):
-                    break  # a commit failed: the next task gets a fresh connection
+                if not _run_task(item, backend._after_task) or backend._session_spoiled:
+                    break  # a commit (or a rollback) failed: the next task gets a fresh connection
                 if _readers_waiting or time.monotonic() - began > _SESSION_SECONDS:
                     break
                 try:
@@ -371,6 +371,8 @@ class DuckDBSQLiteBackend:
         # The writer's open connection while it runs a batch of tasks (see _begin_session).
         self._session_con = None
         self._session_thread: int | None = None
+        # A rollback on the session's connection failed: the writer ends the session after the task (_roll_back).
+        self._session_spoiled = False
         # The connection a thread's reads share while it is inside `reading()`, by thread id.
         self._reading: dict[int, Any] = {}
         # Rows waiting to be written, in the order queued: (rows per table, whole). A step's rows are one whole
@@ -526,6 +528,7 @@ class DuckDBSQLiteBackend:
             con = _sqlite3.connect(str(self.db_path))
         self._session_con = con
         self._session_thread = threading.get_ident()
+        self._session_spoiled = False
 
     def _after_task(self, succeeded: bool) -> None:
         """SQLite keeps a transaction open until told otherwise; each task keeps its own all-or-nothing outcome."""
@@ -829,6 +832,7 @@ class DuckDBSQLiteBackend:
     def _commit_flush(self, pending: dict, active: dict) -> bool:
         """Write one flush's rows and commit them. False when they were not (logged): the caller queues them again."""
         con = self._connect()
+        in_transaction = False
         try:
             if _BACKEND == "duckdb":
                 # One transaction, so that a flush stopped half-way (a kill, a crash) stores none of its rows. A
@@ -836,25 +840,25 @@ class DuckDBSQLiteBackend:
                 # one on its own, as before (a failed row is retried, logged, and does not take the others along).
                 try:
                     con.execute("BEGIN TRANSACTION")
+                    in_transaction = True
                     written = self._write_flush(con, pending, active, strict=True)
                 except Exception:
-                    con.execute("ROLLBACK")
+                    if in_transaction:
+                        in_transaction = False
+                        if not self._roll_back(con):
+                            raise  # not on a connection in a state nobody knows: queued again
                     written = self._write_flush(con, pending, active, strict=False)
-                except BaseException:
-                    con.execute("ROLLBACK")
-                    raise
                 else:
                     con.execute("COMMIT")
+                    in_transaction = False
             else:  # SQLite: the statements of a task are one transaction already, committed below
                 written = self._write_flush(con, pending, active, strict=False)
             # The real commit, here: on the writer's session connection `commit()` does nothing until the task
             # ends, and a commit that failed there would lose every row this flush took off the queue.
             getattr(con, "_con", con).commit()
         except BaseException as e:
-            try:
-                getattr(con, "_con", con).rollback()
-            except Exception:
-                pass
+            if _BACKEND != "duckdb" or in_transaction:  # DuckDB refuses a rollback with no transaction open
+                self._roll_back(con)
             # Queued again, in front, as one whole: the next flush (the next row queued, or `settle`) writes them.
             # Nothing is submitted for them (see _flush_rows), so a commit that keeps failing does not spin.
             log_storage_error(e, component="_flush_rows", note="the flush was not committed; its rows are queued again",
@@ -867,6 +871,20 @@ class DuckDBSQLiteBackend:
         with self._pending_lock:
             self._written_rows.update(written)
         return True
+
+    def _roll_back(self, con) -> bool:
+        """Roll back a flush's writes. When that fails the connection is in a state nobody knows (a transaction
+        may be left open), so the writer ends its session after this task and the next one opens a fresh one."""
+        try:
+            if _BACKEND == "duckdb":
+                con.execute("ROLLBACK")
+            else:
+                getattr(con, "_con", con).rollback()
+            return True
+        except Exception as e:
+            self._session_spoiled = True
+            log_storage_error(e, component="_flush_rows", note="the rollback failed; the writer opens a new connection")
+            return False
 
     def _write_flush(self, con, pending: dict, active: dict, *, strict: bool) -> list:
         """Write a flush's rows and active states on *con*; return the rows of the repeated tables it stored.

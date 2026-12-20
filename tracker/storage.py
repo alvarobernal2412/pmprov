@@ -1259,12 +1259,13 @@ class DuckDBSQLiteBackend:
         """Return the artifact_state_id this state's own step actually
         produced (materialized new content here), or None.
 
-        Deliberately excludes alias rows (mime_type
-        'application/x-pmprov-ui-alias+json') -- those link an artifact this
+        Deliberately excludes stand-in rows (mime_type
+        'application/x-pmprov-ui-alias+json') -- a UI-interaction step's alias,
+        or (in histories recorded before 0.13) a link to an artifact this
         state's step did NOT touch, carried forward for the "what's the
-        current artifact set" overview (see _link_untouched_artifacts in
-        runtime.py). Answering "does THIS state have its own materialized
-        artifact" must ignore them, or every state would look snapshotted.
+        current artifact set" overview. Answering "does THIS state have its
+        own materialized artifact" must ignore them, or every state would look
+        snapshotted.
         """
         con = self._connect(read_only=True)
         try:

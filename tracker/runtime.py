@@ -957,7 +957,6 @@ class RuntimeTracker:
                 self.storage.save_param_values_async(param_values)
             if delta:
                 self.storage.save_delta_async(delta, step_id)
-            touched: set[str] = set()
             persisted_names: set[str] = set()
             stored_now: dict[int, str] = {}  # id(object) -> artifact_state_id stored or bound in this step
             if alias_of is not None:
@@ -975,7 +974,6 @@ class RuntimeTracker:
                     self.storage.save_artifact_records_async(
                         records.get("artifact_obj"), artifact_state_obj, self._history.history_id
                     )
-                    touched.add(artifact_state_obj.artifact_id)
                     label = out_name or _generated_label(records["label"], artifact_state_obj.artifact_id)
                     if not out_name:
                         self._transient_labels.add(label)
@@ -989,7 +987,7 @@ class RuntimeTracker:
                     if out_name and out_name not in persisted_names:
                         self._bindings.pop(out_name, None)
                         self._tracked.pop(out_name, None)
-                self._refresh_tracked(output_state_id, input_state_id, func_name, persisted_names, stored_now, touched)
+                self._refresh_tracked(output_state_id, input_state_id, func_name, persisted_names, stored_now)
                 # Every state maps each artifact it holds to its version; nothing is written for untouched ones.
                 self.storage.save_state_artifacts_async(output_state_id, self._state_mapping())
                 self.storage.save_state_bindings_async(output_state_id, self._bindings)
@@ -1261,7 +1259,7 @@ class RuntimeTracker:
         self._tracked[name] = (ref, fingerprint)
 
     def _refresh_tracked(self, output_state_id: str, input_state_id: str, func_name: str,
-                         bound_now: set, stored_now: dict, touched: set) -> None:
+                         bound_now: set, stored_now: dict) -> None:
         """Version every other bound variable whose object changed during this step.
 
         A step can change an object through a name it never mentions
@@ -1296,7 +1294,6 @@ class RuntimeTracker:
                 self.storage.save_artifact_records_async(
                     records.get("artifact_obj"), state, self._history.history_id
                 )
-                touched.add(state.artifact_id)
                 self._bindings[name] = state.artifact_state_id
                 stored_now[id(obj)] = state.artifact_state_id
                 self._track(name, obj)

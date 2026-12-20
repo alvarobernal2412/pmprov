@@ -69,3 +69,13 @@ def test_settle_on_the_writer_thread_returns(tmp_path):
 
     storage._executor.submit(storage.settle).result(timeout=10)
     assert _settles(storage)
+
+
+def test_settle_after_shutdown_returns_quietly(tmp_path):
+    """At interpreter exit the executor is shut down; a checkout then must not raise from settle()."""
+    storage = _backend(tmp_path)
+    storage.save_state_bindings_async("s1", {"x": "v1"})
+    storage._executor.shutdown(wait=True)
+
+    storage.settle()
+    assert storage.load_state_bindings("s1") == {"x": "v1"}  # shutdown drained what was queued

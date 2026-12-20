@@ -424,3 +424,69 @@ def test_a_write_queued_after_the_shutdown_is_reported_unstored(tmp_path, queue_
 def _queue_a_step(storage):
     with storage.queueing_step():
         storage._queue_rows("state_bindings", _bindings(1))
+
+
+class _FailsAfterWrite:
+    """Once a row of state_bindings was written on it, the next *state["commits"]* commits and the next
+    *state["rollbacks"]* rollbacks fail (SQLite: commit() and rollback(); DuckDB: COMMIT and ROLLBACK, the
+    statements). The counts are shared by every connection of the backend; *calls* lists what was asked."""
+
+    def __init__(self, con, state):
+        self._con, self._state, self._armed, self.calls = con, state, False, []
+
+    def _end(self, kind):
+        if not self._armed:
+            return
+        self.calls.append(kind)
+        if self._state[kind + "s"]:
+            self._state[kind + "s"] -= 1
+            raise RuntimeError(f"the {kind} failed")
+
+    def execute(self, sql, *args):
+        statement = sql.strip().upper()
+        if "INTO STATE_BINDINGS" in statement:
+            self._armed = True
+        if statement in ("COMMIT", "ROLLBACK"):
+            self._end(statement.lower())
+        return self._con.execute(sql, *args)
+
+    def commit(self):
+        if storage_module._BACKEND == "sqlite":
+            self._end("commit")
+        self._con.commit()
+
+    def rollback(self):
+        if storage_module._BACKEND == "sqlite":
+            self._end("rollback")
+        self._con.rollback()
+
+    def __getattr__(self, name):
+        return getattr(self._con, name)
+
+
+def _fails_after_write(tmp_path, monkeypatch, commits=1, rollbacks=1):
+    """A backend whose session connections are _FailsAfterWrite, and the list of them in the order opened."""
+    storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    state, opened = {"commits": commits, "rollbacks": rollbacks}, []
+    begin = storage._begin_session
+
+    def begin_session():
+        begin()
+        storage._session_con = _FailsAfterWrite(storage._session_con, state)
+        opened.append(storage._session_con)
+
+    monkeypatch.setattr(storage, "_begin_session", begin_session)
+    return storage, opened
+
+
+sqlite_only = pytest.mark.skipif(storage_module._BACKEND != "sqlite", reason="DuckDB commits no task at its end")
+
+
+@sqlite_only
+def test_a_connection_whose_rollback_failed_is_not_committed_on(tmp_path, monkeypatch):
+    storage, opened = _fails_after_write(tmp_path, monkeypatch)
+    storage._queue_rows("state_bindings", _bindings(1))
+    assert storage.settle() is True  # the flush asked again for its rows, on a new connection
+
+    assert opened[0].calls == ["commit", "rollback"]
+    assert _count(storage, "state_bindings") == 1

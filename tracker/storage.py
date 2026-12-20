@@ -552,8 +552,9 @@ class DuckDBSQLiteBackend:
             future.set_exception(exc)
 
     def _after_task(self, succeeded: bool) -> None:
-        """SQLite keeps a transaction open until told otherwise; each task keeps its own all-or-nothing outcome."""
-        if _BACKEND == "sqlite" and self._session_con is not None:
+        """SQLite keeps a transaction open until told otherwise; each task keeps its own all-or-nothing outcome.
+        Not on a connection whose rollback failed: what it would commit is not known (the session ends after)."""
+        if _BACKEND == "sqlite" and self._session_con is not None and not self._session_spoiled:
             (self._session_con.commit if succeeded else self._session_con.rollback)()
 
     def _end_session(self) -> None:

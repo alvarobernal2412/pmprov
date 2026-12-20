@@ -476,9 +476,14 @@ class DuckDBSQLiteBackend:
                 if retry:  # rows of a flush that failed to commit, queued again with no flush to write them
                     self._flush_queued = retried = True
                 queued = self._flush_queued
-            if retry:
-                self._executor.submit(self._flush_rows)
             try:
+                if retry:
+                    try:
+                        self._executor.submit(self._flush_rows)
+                    except RuntimeError:
+                        with self._pending_lock:  # no flush was queued for them: the flag must not say so
+                            self._flush_queued = False
+                        raise
                 done = self._executor.submit(_nothing)
             except RuntimeError:  # shut down meanwhile
                 return

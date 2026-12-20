@@ -139,3 +139,17 @@ def test_settle_asks_again_for_a_flush_of_only_an_active_state(tmp_path, monkeyp
 
     assert _settles(storage)
     assert _active_state(storage) == "s1"
+
+
+def test_a_shutdown_just_before_settle_asks_again_does_not_raise(tmp_path, monkeypatch):
+    storage, failing = _storage(tmp_path, monkeypatch)
+    failing[0] = True
+    storage._queue_rows("state_bindings", _bindings(10))
+    assert _settles(storage)  # the rows are queued again, with no flush to write them
+
+    def shut_down(function, /, *args, **kwargs):
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(storage._executor, "submit", shut_down)  # shut down after settle looked
+    storage.settle()
+    assert storage._flush_queued is False

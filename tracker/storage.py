@@ -802,11 +802,11 @@ class DuckDBSQLiteBackend:
                 try:
                     stored = (not pending and not active) or self._commit_flush(pending, active)
                 finally:
+                    if not stored:  # not committed, or stopped by a BaseException: queued again at the end
+                        failed.append((pending, active))
                     if more and not stored:
                         with self._pending_lock:
                             self._flush_queued = False
-                if not stored:
-                    failed.append((pending, active))
                 if not more:
                     return
                 if not self._executor._closed:
@@ -850,7 +850,7 @@ class DuckDBSQLiteBackend:
             # The real commit, here: on the writer's session connection `commit()` does nothing until the task
             # ends, and a commit that failed there would lose every row this flush took off the queue.
             getattr(con, "_con", con).commit()
-        except Exception as e:
+        except BaseException as e:
             try:
                 getattr(con, "_con", con).rollback()
             except Exception:
@@ -859,6 +859,8 @@ class DuckDBSQLiteBackend:
             # Nothing is submitted for them (see _flush_rows), so a commit that keeps failing does not spin.
             log_storage_error(e, component="_flush_rows", note="the flush was not committed; its rows are queued again",
                               rows=sum(len(r) for r in pending.values()))
+            if not isinstance(e, Exception):  # stopped (a kill, an interrupt): stop the task too, as before
+                raise
             return False
         finally:
             con.close()

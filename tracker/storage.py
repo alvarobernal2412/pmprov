@@ -472,7 +472,7 @@ class DuckDBSQLiteBackend:
             # flag read afterwards cannot tell that the last flush is still writing. With none queued, the one
             # that may be running was dequeued before the task submitted below, which therefore runs after it.
             with self._pending_lock:
-                retry = bool(self._pending_rows) and not self._flush_queued and not retried
+                retry = bool(self._pending_rows or self._pending_active) and not self._flush_queued and not retried
                 if retry:  # rows of a flush that failed to commit, queued again with no flush to write them
                     self._flush_queued = retried = True
                 queued = self._flush_queued

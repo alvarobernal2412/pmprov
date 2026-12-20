@@ -114,3 +114,28 @@ def test_a_shutdown_whose_commits_keep_failing_ends(tmp_path, monkeypatch):
 
     assert _shut_down_behind(storage, gate)
     assert _count(storage, "state_bindings") == 0
+
+
+def _active_state(storage):
+    con = storage._connect()
+    try:
+        return con.execute("SELECT active_state_id FROM analysis_histories WHERE history_id = 'h'").fetchone()[0]
+    finally:
+        con.close()
+
+
+def test_settle_asks_again_for_a_flush_of_only_an_active_state(tmp_path, monkeypatch):
+    storage, failing = _storage(tmp_path, monkeypatch)
+    con = storage._connect()
+    try:
+        con.execute("INSERT INTO analysis_histories VALUES ('h', 'n', 't', NULL)")
+        getattr(con, "commit", lambda: None)()
+    finally:
+        con.close()
+    failing[0] = True
+    storage.update_history_active_state_async("h", "s1")
+    assert _settles(storage)
+    failing[0] = False
+
+    assert _settles(storage)
+    assert _active_state(storage) == "s1"

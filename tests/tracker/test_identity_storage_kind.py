@@ -81,3 +81,36 @@ def test_a_frame_whose_storage_kind_changes_is_a_new_artifact(rt):
     _make(rt, "p", _pickled_frame([True, False]))
 
     assert _artifact_of(rt, "p") != artifact
+
+
+def _changed_in_place(rt, df, column_values):
+    def change(d):
+        d["v"] = column_values
+        return d
+
+    rt.trace_step(func=change, func_name="change_df", raw_line="df = change_df(df)", args=[df], kwargs={},
+                  targets=["df"])
+    rt.storage.settle()
+
+
+def test_a_frame_changed_in_place_to_another_storage_kind_is_a_new_artifact(rt):
+    """As a re-run that flips the kind (above): the kind is the storage kind of the version written."""
+    df = pd.DataFrame({"v": [1, 2]})
+    rt.trace_step(func=lambda: df, func_name="make_df", raw_line="df = make_df()", args=[], kwargs={}, targets=["df"])
+    rt.storage.settle()
+    artifact = _artifact_of(rt, "df")
+    _changed_in_place(rt, df, pd.Series([True, False], dtype=object))
+
+    assert _mime(rt, "df") == "application/x-pmprov-pickle"
+    assert _artifact_of(rt, "df") != artifact
+
+
+def test_a_frame_changed_in_place_within_its_storage_kind_keeps_its_artifact(rt):
+    df = pd.DataFrame({"v": [1, 2]})
+    rt.trace_step(func=lambda: df, func_name="make_df", raw_line="df = make_df()", args=[], kwargs={}, targets=["df"])
+    rt.storage.settle()
+    artifact = _artifact_of(rt, "df")
+    _changed_in_place(rt, df, [5, 6])
+
+    assert _mime(rt, "df") == "application/vnd.apache.parquet"
+    assert _artifact_of(rt, "df") == artifact

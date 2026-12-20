@@ -1391,6 +1391,11 @@ class RuntimeTracker:
             mime_type = "application/vnd.apache.parquet"
 
         identity_type = _identity_type(obj, mime_type)
+        if artifact_id is not None and identity_type is not None \
+                and self._artifact_types.get(artifact_id, identity_type) != identity_type:
+            # the same object, changed so that it is stored as another kind: a new artifact, as when a re-run
+            # binds such a value to the name (the kind is the storage kind of the version written)
+            artifact_id = None
         if artifact_id is None and name is not None and identity_type is not None:
             artifact_id = self._artifact_held_by(name, identity_type)
         if artifact_id is None:

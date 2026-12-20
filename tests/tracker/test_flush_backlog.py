@@ -465,3 +465,20 @@ def test_a_rollback_that_fails_ends_the_writers_session(tmp_path, monkeypatch):
     assert opened[0].calls == ["commit", "rollback"]
     assert storage.settle() is True
     assert _count(storage, "state_bindings") == 10
+
+
+def test_the_shutdown_drain_goes_on_on_a_new_connection_after_a_failed_rollback(tmp_path, monkeypatch):
+    storage, opened = _fails_after_write(tmp_path, monkeypatch)
+    used, commit_flush = [], storage._commit_flush
+    monkeypatch.setattr(storage, "_commit_flush",
+                        lambda *args, **kwargs: used.append(storage._session_con) or commit_flush(*args, **kwargs))
+    gate = threading.Event()
+    storage._executor.submit(gate.wait)
+    storage._queue_rows("state_bindings", _bindings(2 * storage._FLUSH_ROWS + 1000))
+    storage._executor.shutdown(wait=False)  # the backlog is written by the drain, three parts in one task
+    gate.set()
+    storage._executor._thread.join(20)
+
+    assert len(used) == 3 and used[0] is opened[0]
+    assert used[1] is not used[0] and used[2] is used[1]
+    assert _count(storage, "state_bindings") == storage._FLUSH_ROWS + 1000  # the first part had its last attempt

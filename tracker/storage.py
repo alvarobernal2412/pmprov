@@ -827,6 +827,10 @@ class DuckDBSQLiteBackend:
         failed: list = []
         try:
             while True:
+                if self._session_spoiled and not self._new_session_connection():
+                    with self._pending_lock:  # the rest stays queued (logged), with no flush to write it
+                        self._flush_queued = False
+                    return
                 with self._pending_lock:
                     last = self._executor._closed  # taken after the shutdown: these rows get no other attempt
                     pending = self._take_rows()
@@ -867,6 +871,21 @@ class DuckDBSQLiteBackend:
                 for _, active in failed:
                     for history_id, state_id in active.items():
                         self._pending_active.setdefault(history_id, state_id)
+
+    def _new_session_connection(self) -> bool:
+        """Replace the session's connection, whose rollback failed, for a flush that goes on writing (the drain
+        at shutdown, which cannot leave the rest to a new session). False when no connection could be opened."""
+        try:
+            self._session_con.close()
+        except Exception:
+            pass
+        try:
+            self._session_con = (_duckdb.connect if _BACKEND == "duckdb" else _sqlite3.connect)(str(self.db_path))
+        except Exception as e:
+            log_storage_error(e, component="_flush_rows", note="no new connection; the rest stays queued")
+            return False
+        self._session_spoiled = False
+        return True
 
     def _queue_again(self, pending: dict, active: dict, release: bool) -> bool:
         """Queue a flush's rows again, in front, as one whole; *release*: clear the flag this flush held.

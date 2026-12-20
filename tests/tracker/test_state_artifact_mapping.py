@@ -223,3 +223,30 @@ def test_a_binding_that_cannot_be_mapped_is_warned_about_once(rt, tmp_path, monk
 
     warned = [r.getMessage() for r in caplog.records if "ghost" in r.getMessage()]
     assert len(warned) == 1
+
+
+def test_a_name_whose_artifact_was_recovered_keeps_it_when_rebound(rt, tmp_path, monkeypatch):
+    _frame(rt, "a", [1, 2])
+    artifact = _artifact_of(rt, "a")
+    again = _resumed_without_refs(rt, tmp_path, monkeypatch)
+    _plain(again)  # the lookup recovers a's artifact
+
+    _frame(again, "a", [3])
+
+    assert _artifact_of(again, "a") == artifact
+
+
+def test_a_lookup_that_raises_is_not_repeated_at_every_step(rt, tmp_path, monkeypatch):
+    _frame(rt, "a", [1, 2])
+    again = _resumed_without_refs(rt, tmp_path, monkeypatch)
+    calls = []
+
+    def broken(ids):
+        calls.append(ids)
+        raise RuntimeError("the database is busy")
+
+    monkeypatch.setattr(again.storage, "load_artifact_refs", broken)
+    _plain(again, 1)
+    _plain(again, 2)
+
+    assert len(calls) == 1

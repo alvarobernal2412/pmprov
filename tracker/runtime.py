@@ -1506,14 +1506,24 @@ class RuntimeTracker:
             return
         try:
             refs = self.storage.load_artifact_refs(missing)
-        except Exception as e:
+        except Exception as e:  # not tried again at every step: their names are warned about once
             log_trace_warning("artifact references could not be loaded", step="state_mapping", error=e)
+            self._unresolved.update(missing)
             return
         for version, ref in refs.items():
             self._artifact_of[version] = ref["artifact_id"]
             if ref["real_artifact_state_id"] != version:
                 self._real_version[version] = ref["real_artifact_state_id"]
         self._unresolved.update(v for v in missing if v not in refs)
+        try:  # the type and storage kind, as _load_refs takes them, so that a name rebound keeps its artifact
+            mimes = self.storage.load_version_mimes([r["real_artifact_state_id"] for r in refs.values()])
+        except Exception as e:
+            log_trace_warning("artifact kinds could not be loaded", step="state_mapping", error=e)
+            return
+        for ref in refs.values():
+            kind = _MIME_KINDS.get(mimes.get(ref["real_artifact_state_id"], ""))
+            if kind is not None:
+                self._artifact_types[ref["artifact_id"]] = f"{ref['artifact_type']}/{kind}"
 
     def _make_param_value(self, param_id: str, step_id: str, value: Any):
         """Map a runtime Python value to the appropriate ParameterValue subclass."""

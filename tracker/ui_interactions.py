@@ -125,6 +125,8 @@ def _trace_ui_step(
         log_trace_warning("UI interaction parameter serialisation failed",
                           step="param_values", func_name=func_name, error=e)
 
+    # Labels of a no-target output loaded by resume/checkout belong to that state only (as in trace_step).
+    self._drop_transient_labels()
     artifact_records: dict = {}
     self._created = {}
     artifact_path: Optional[str] = None

@@ -153,3 +153,15 @@ def test_a_raise_while_binding_a_no_target_output_does_not_leave_its_label(rt, m
     with pytest.raises(RuntimeError):
         _none(rt)
     assert rt._bindings == {} and not rt._tracked and not rt._transient_labels
+
+
+def test_a_ui_step_right_after_a_resume_does_not_list_the_generated_label(rt, tmp_path):
+    own = _none(rt)
+    rt2 = _reopen(rt, tmp_path)
+    assert len(rt2._bindings) == 1
+    ui = rt2.trace_ui_step(widget_type="slider", changed={"k": 1})
+    _settle(rt2)
+    assert rt2.storage.load_state_bindings(ui) == {}
+    assert rt2.storage.load_state_artifact_map(ui) == {}
+    assert len(rt2.storage.load_state_bindings(own)) == 1
+    assert len(rt2.storage.load_state_artifact_map(own)) == 1

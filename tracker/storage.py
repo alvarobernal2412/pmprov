@@ -748,12 +748,22 @@ class DuckDBSQLiteBackend:
         with self._pending_lock:
             pending = self._take_rows()
             active, self._pending_active = self._pending_active, {}
+            # With rows left the flag stays set: this flush submits the next one once its own rows are committed.
+            # Submitted before, the next one would take these rows again when their commit fails, and so on.
             more = bool(self._pending_rows)
             self._flush_queued = more
-        if more:
-            self._executor.submit(self._flush_rows)
-        if not pending and not active:
-            return
+        stored = False
+        try:
+            stored = (not pending and not active) or self._commit_flush(pending, active)
+        finally:
+            if more and stored:
+                self._executor.submit(self._flush_rows)
+            elif more:  # not committed: nothing is submitted, the next row queued (or `settle`) asks again
+                with self._pending_lock:
+                    self._flush_queued = False
+
+    def _commit_flush(self, pending: dict, active: dict) -> bool:
+        """Write one flush's rows and commit them. False when they were not: they are queued again, in front."""
         con = self._connect()
         try:
             if _BACKEND == "duckdb":
@@ -782,7 +792,7 @@ class DuckDBSQLiteBackend:
             except Exception:
                 pass
             # Queued again, in front, as one whole: the next flush (the next row queued, or `settle`) writes them.
-            # Nothing is submitted from here, so a commit that keeps failing does not spin.
+            # Nothing is submitted for them (see _flush_rows), so a commit that keeps failing does not spin.
             log_storage_error(e, component="_flush_rows", note="the flush was not committed; its rows are queued again",
                               rows=sum(len(r) for r in pending.values()))
             with self._pending_lock:
@@ -790,11 +800,12 @@ class DuckDBSQLiteBackend:
                     self._pending_rows.insert(0, (pending, True))
                 for history_id, state_id in active.items():
                     self._pending_active.setdefault(history_id, state_id)
-            return
+            return False
         finally:
             con.close()
         with self._pending_lock:
             self._written_rows.update(written)
+        return True
 
     def _write_flush(self, con, pending: dict, active: dict, *, strict: bool) -> list:
         """Write a flush's rows and active states on *con*; return the rows of the repeated tables it stored.

@@ -186,46 +186,6 @@ def test_checkout_of_a_state_whose_writes_are_still_queued_says_so(tmp_path, mon
     failing[0] = False
 
 
-class _RollbackFails(_CommitFails):
-    """Its commit fails, and so does the rollback after it, while *failing[0]*."""
-
-    def execute(self, sql, *args):
-        if self._failing[0] and sql.strip().upper() == "ROLLBACK":
-            raise RuntimeError("the connection is gone")
-        return super().execute(sql, *args)
-
-    def rollback(self):
-        if self._failing[0]:
-            raise RuntimeError("the connection is gone")
-        self._con.rollback()
-
-
-def test_a_rollback_that_fails_ends_the_writers_session(tmp_path, monkeypatch):
-    storage, failing, sessions = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a"), [False], []
-    begin = storage._begin_session
-
-    def begin_session():
-        begin()
-        sessions.append(storage._session_con)
-        storage._session_con = _RollbackFails(storage._session_con, failing)
-
-    monkeypatch.setattr(storage, "_begin_session", begin_session)
-    flushed_on, flush = [], storage._flush_rows
-    storage._flush_rows = lambda: flushed_on.append(storage._session_con._con) or flush()
-    gate = threading.Event()
-    storage._executor.submit(gate.wait)  # the flush and the task after it run in one session, unless it ends
-    failing[0] = True
-    storage._queue_rows("state_bindings", _bindings(10))
-    # the task after the flush works again (SQLite commits every task) and tells which connection it ran on
-    after = storage._executor.submit(lambda: failing.__setitem__(0, False) or storage._session_con._con)
-    gate.set()
-    connection = after.result(20)
-
-    assert connection is not flushed_on[0] and connection is sessions[-1]
-    assert storage.settle() is True
-    assert _count(storage, "state_bindings") == 10
-
-
 def _settle_result(storage, seconds=20):
     """(whether `settle` returned within *seconds*, what it returned)."""
     out = []
@@ -490,3 +450,18 @@ def test_a_connection_whose_rollback_failed_is_not_committed_on(tmp_path, monkey
 
     assert opened[0].calls == ["commit", "rollback"]
     assert _count(storage, "state_bindings") == 1
+
+
+def test_a_rollback_that_fails_ends_the_writers_session(tmp_path, monkeypatch):
+    """Only the failed rollback can end it: the commit SQLite makes after each task would work again."""
+    storage, opened = _fails_after_write(tmp_path, monkeypatch)
+    gate = threading.Event()
+    storage._executor.submit(gate.wait)  # the flush and the task after it run in one session, unless it ends
+    storage._queue_rows("state_bindings", _bindings(10))
+    after = storage._executor.submit(lambda: storage._session_con)
+    gate.set()
+
+    assert after.result(20) is not opened[0]
+    assert opened[0].calls == ["commit", "rollback"]
+    assert storage.settle() is True
+    assert _count(storage, "state_bindings") == 10

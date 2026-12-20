@@ -699,20 +699,26 @@ class DuckDBSQLiteBackend:
                     continue
                 unique = list({row[:2] if table in ("state_bindings", "state_artifacts") else row[0]:
                                row for row in rows}.values())  # the last row queued for a key wins
-                try:
-                    if table in self._ORDERED_TABLES:
-                        per_statement = max(1, 900 // width)
-                        for start in range(0, len(unique), per_statement):
-                            chunk = unique[start:start + per_statement]
-                            if not self._insert_new_rows(con, table, width, chunk):
-                                self._insert_rows(con, table, width, chunk)
-                    else:
-                        self._insert_rows(con, table, width, unique)
-                except Exception:
-                    continue  # the rows that failed are logged by _insert_rows; the others were written
+                step = max(1, 900 // width if table in self._ORDERED_TABLES else len(unique))
+                error, lost = None, set()
+                for start in range(0, len(unique), step):
+                    chunk = unique[start:start + step]
+                    for attempt in (1, 2):  # a chunk that failed goes in once more: a transient error may pass
+                        try:
+                            if attempt == 2 or table not in self._ORDERED_TABLES or \
+                                    not self._insert_new_rows(con, table, width, chunk):
+                                self._insert_rows(con, table, width, chunk)  # logs each row that fails
+                            break
+                        except Exception as e:
+                            if attempt == 2:
+                                error = error or e
+                                lost.update(chunk)
+                if error is not None:  # a state whose mapping rows are lost reads from its own rows: say so
+                    log_storage_error(error, component="_flush_rows", table=table,
+                                      note="rows not written, up to", rows=len(lost))
                 if table in self._REPEATED_TABLES:
                     with self._pending_lock:
-                        self._written_rows.update((table, *row) for row in unique)
+                        self._written_rows.update((table, *row) for row in unique if row not in lost)
             for history_id, state_id in active.items():
                 try:
                     con.execute("UPDATE analysis_histories SET active_state_id=? WHERE history_id=?",

@@ -1908,7 +1908,8 @@ class DuckDBSQLiteBackend:
 
     def load_artifact_lifecycle(self, state_id: str) -> list[dict]:
         """
-        Return the ordered evolution chain of the artifact associated with state_id.
+        Return the ordered evolution chain of the artifact associated with state_id, on the state's line (see
+        _line_of): versions another branch made of the same artifact are not listed.
         Returns [] when no artifact is recorded for state_id.
         """
         con = self._connect(read_only=True)
@@ -1964,8 +1965,10 @@ class DuckDBSQLiteBackend:
                     WHERE ast.artifact_id = ?
                     ORDER BY st.timestamp
                 """, _p(artifact_id)).fetchall()
+            line = self._line_of(con, state_id)
         finally:
             con.close()
+        rows = [r for r in rows if r[0] in line]
 
         return [
             {
@@ -1983,6 +1986,32 @@ class DuckDBSQLiteBackend:
             }
             for r in rows
         ]
+
+    @staticmethod
+    def _line_of(con, state_id: str) -> set[str]:
+        """The states of *state_id*'s line: its ancestors, itself and what follows it on its own branch.
+
+        Two branches can version one artifact (both rebind a name); each lists its own versions only."""
+        rows = con.execute(
+            "SELECT state_id, branch_id, derived_from_state_id FROM analysis_states WHERE history_id = "
+            "(SELECT history_id FROM analysis_states WHERE state_id = ?)", _p(state_id)).fetchall()
+        branch_of = {r[0]: r[1] for r in rows}
+        parent_of = {r[0]: r[2] for r in rows}
+        line, state = set(), state_id
+        while state and state not in line:  # ancestors, across branches
+            line.add(state)
+            state = parent_of.get(state)
+        children: dict[str, list[str]] = {}
+        for child, parent in parent_of.items():
+            if parent and branch_of[child] == branch_of.get(state_id):
+                children.setdefault(parent, []).append(child)
+        todo = [state_id]
+        while todo:  # descendants on the same branch
+            for child in children.get(todo.pop(), []):
+                if child not in line:
+                    line.add(child)
+                    todo.append(child)
+        return line
 
     def load_artifact_path(self, artifact_state_id: str) -> Optional[str]:
         """Return the Parquet content_ref for an artifact_state_id, or None."""

@@ -199,3 +199,25 @@ def test_the_visualisation_takes_the_states_own_artifact(rt):
 
     assert pairs[sa] == tuple(own)
     assert p not in pairs
+
+
+def test_lifecycle_keeps_to_the_branch_of_the_state(rt):
+    """Two branches from one state both rebind x: a state's lifecycle lists its own line of versions only."""
+    def make(n):
+        rt.trace_step(func=lambda v: pd.DataFrame({"v": [v]}), func_name="make_x", raw_line="x = make_x(n)",
+                      args=[n], kwargs={}, targets=["x"])
+        rt.storage.settle()
+        return rt._current_state_id
+
+    s0 = make(0)
+    a1, a2 = make(1), make(2)
+    rt.checkout(s0)
+    b1, b2 = make(10), make(11)
+    assert _artifact(rt, _version(rt, b2)) == _artifact(rt, _version(rt, a2))  # one artifact on both branches
+
+    def line(state_id):
+        return [c["state_id"] for c in rt.storage.load_artifact_lifecycle(state_id)]
+
+    assert line(a1) == line(a2) == [s0, a1, a2]
+    assert line(b1) == line(b2) == [s0, b1, b2]
+    assert line(s0) == [s0, a1, a2]  # the branch the state is on

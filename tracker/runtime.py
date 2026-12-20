@@ -1380,8 +1380,8 @@ class RuntimeTracker:
                 name=name if name is not None else f"{label}_{artifact_id[:8]}",
                 artifact_type=_infer_artifact_type(obj),
             )
-            if tracked:
-                self._artifact_registry[obj_python_id] = artifact_id
+        if tracked:  # also when the artifact came by name: a stale entry of a dead object must not stay
+            self._artifact_registry[obj_python_id] = artifact_id
 
         if artifact_path.endswith(".plotly.json"):
             mime_type = "application/vnd.plotly.v1+json"

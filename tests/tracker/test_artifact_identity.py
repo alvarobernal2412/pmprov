@@ -196,3 +196,53 @@ def test_lifecycle_of_a_name_lists_its_versions_in_order(rt):
     _settle(rt)
 
     assert len(rt.storage.load_artifact_lifecycle(last)) == 3
+
+
+def _set_column(frame):
+    frame["c"] = 1
+    return frame
+
+
+def test_a_change_in_place_after_a_rerun_stays_the_same_artifact(rt):
+    _frame(rt, "a", [1])
+    frame = pd.DataFrame({"v": [2]})
+    _make(rt, "a", frame)  # produced again: takes its artifact by name
+    first = _artifact_of(rt, "a")
+
+    rt.trace_step(func=_set_column, func_name="set_column", raw_line="a['c'] = 1", args=[frame], kwargs={},
+                  targets=["a"])
+
+    assert _artifact_of(rt, "a") == first and _count(rt, "artifacts") == 1
+
+
+def test_an_alias_after_a_rerun_then_a_change_through_it_keeps_one_artifact(rt):
+    from tracker.step_ops import alias
+
+    _frame(rt, "a", [1])
+    frame = pd.DataFrame({"v": [2]})
+    _make(rt, "a", frame)  # produced again: takes its artifact by name
+    first = _artifact_of(rt, "a")
+    rt.trace_step(func=alias, func_name="alias", raw_line="b = a", args=[frame], kwargs={}, targets=["b"])
+    rt.trace_step(func=_set_column, func_name="set_column", raw_line="b['c'] = 1", args=[frame], kwargs={},
+                  targets=["b"])
+
+    assert _artifact_of(rt, "a") == first and _artifact_of(rt, "b") == first
+    assert _count(rt, "artifacts") == 1
+
+
+def test_a_collected_objects_registry_entry_is_not_used_for_a_new_object_at_its_address(rt):
+    _frame(rt, "y", [0])
+    mine = _artifact_of(rt, "y")
+    _frame(rt, "x", [1])
+    dead_xs = _artifact_of(rt, "x")
+    frame = pd.DataFrame({"v": [2]})
+    # x's frame was collected and *frame* landed on its address: its entry is still there, its reference dead.
+    rt._artifact_registry[id(frame)] = dead_xs
+    rt._registered_refs[id(frame)] = lambda: None
+    _make(rt, "y", frame)  # produced again: takes y's artifact by name
+    assert _artifact_of(rt, "y") == mine
+
+    rt.trace_step(func=_set_column, func_name="set_column", raw_line="y['c'] = 1", args=[frame], kwargs={},
+                  targets=["y"])
+
+    assert _artifact_of(rt, "y") == mine

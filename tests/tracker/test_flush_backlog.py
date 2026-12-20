@@ -337,3 +337,37 @@ def test_settle_called_while_the_flush_is_committing_asks_again_when_it_fails(tm
 
     assert settling == [True]
     assert _count(storage, "state_bindings") == 1
+
+
+class _HeldPut:
+    """The writer's task queue; putting the first flush waits at *at* until *go* is set."""
+
+    def __init__(self, tasks, flush):
+        self._tasks, self._flush = tasks, flush
+        self.at, self.go = threading.Event(), threading.Event()
+
+    def put(self, item):
+        if item is not storage_module._STOP and item[1] == self._flush and not self.at.is_set():
+            self.at.set()
+            self.go.wait(10)
+        self._tasks.put(item)
+
+    def __getattr__(self, name):
+        return getattr(self._tasks, name)
+
+
+def test_a_flush_submitted_while_the_storage_shuts_down_is_not_lost(tmp_path):
+    storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    held = storage._executor._tasks = _HeldPut(storage._executor._tasks, storage._flush_rows)
+    queueing = threading.Thread(target=storage._queue_rows, args=("state_bindings", _bindings(1)), daemon=True)
+    queueing.start()
+    assert held.at.wait(10)  # submit saw the writer open and is putting the flush
+    closing = threading.Thread(target=storage._executor.shutdown, kwargs={"wait": False}, daemon=True)
+    closing.start()
+    time.sleep(0.3)  # the shutdown runs meanwhile, if nothing holds it back
+    held.go.set()
+    queueing.join(10)
+    closing.join(10)
+    storage._executor._thread.join(20)
+
+    assert _count(storage, "state_bindings") == 1

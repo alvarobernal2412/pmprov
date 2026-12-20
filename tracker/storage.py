@@ -248,6 +248,9 @@ class _WriteExecutor:
     def __init__(self, backend) -> None:
         self._tasks: "queue.SimpleQueue" = queue.SimpleQueue()
         self._closed = False
+        # Held while a task is checked and put, and while shutting down: a task submitted as the executor shuts
+        # down is either refused or put before _STOP, never behind it where nothing would run it.
+        self._lock = threading.Lock()
         self._backend = weakref.ref(backend)
         self._thread = threading.Thread(
             target=_writer_main, args=(self._tasks, self._backend), name="provtrack-io_0"
@@ -261,24 +264,26 @@ class _WriteExecutor:
         return self._thread.is_alive()
 
     def submit(self, function, /, *args, **kwargs) -> Future:
-        if self._closed:
-            raise RuntimeError("cannot schedule new futures after shutdown")
         future: Future = Future()
-        self._tasks.put((future, function, args, kwargs))
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            self._tasks.put((future, function, args, kwargs))
         return future
 
     def shutdown(self, wait: bool = True) -> None:
-        if not self._closed:
-            self._closed = True
-            backend = self._backend()
-            if backend is not None:  # rows queued again after a failed commit, with no flush queued: a last one
-                with backend._pending_lock:
-                    last = bool(backend._pending_rows or backend._pending_active) and not backend._flush_queued
-                    backend._flush_queued = backend._flush_queued or last
-                if last:
-                    self._tasks.put((Future(), backend._flush_rows, (), {}))
-                del backend
-            self._tasks.put(_STOP)
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                backend = self._backend()
+                if backend is not None:  # rows queued again after a failed commit, with no flush queued: a last one
+                    with backend._pending_lock:
+                        last = bool(backend._pending_rows or backend._pending_active) and not backend._flush_queued
+                        backend._flush_queued = backend._flush_queued or last
+                    if last:
+                        self._tasks.put((Future(), backend._flush_rows, (), {}))
+                    del backend
+                self._tasks.put(_STOP)
         if wait and self._thread is not threading.current_thread():
             self._thread.join()
 

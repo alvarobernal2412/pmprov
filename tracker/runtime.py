@@ -277,23 +277,23 @@ def _infer_artifact_type(obj: Any) -> ArtifactType:
     return ArtifactType.OTHER
 
 
-def _identity_type(obj: Any) -> str:
-    """The artifact type plus how the object is stored: a name keeps its artifact only across the same one."""
-    if type(obj).__name__ == "DataFrame":
-        kind = "dataframe"
-    elif type(obj).__name__ == "Figure" and getattr(type(obj), "__module__", "").startswith("plotly"):
-        kind = "figure"
-    else:
-        kind = "pickle"
-    return f"{_infer_artifact_type(obj).value}/{kind}"
-
-
+# How a version is stored, by its mime type. Identity rule 2 (a name keeps its artifact) holds only across the
+# same artifact type and storage kind, taken from the version actually written both in a live session and after
+# resume/checkout, so the two agree. Hence a frame that had to be pickled (object columns, a failed Parquet
+# write) and any other pickled object under the same name share one artifact, and a name whose value changes
+# storage kind (a Parquet frame, then a pickled one) gets a new artifact. A UI stand-in has no kind of its own.
 _MIME_KINDS = {
     "application/vnd.apache.parquet": "dataframe",
     "application/x-pmprov-filter-index+json": "dataframe",
     "application/vnd.plotly.v1+json": "figure",
     "application/x-pmprov-pickle": "pickle",
 }
+
+
+def _identity_type(obj: Any, mime_type: str) -> Optional[str]:
+    """The artifact type plus the storage kind of the version written (None for a stand-in)."""
+    kind = _MIME_KINDS.get(mime_type)
+    return f"{_infer_artifact_type(obj).value}/{kind}" if kind is not None else None
 
 
 def _is_row_filter(pre_snap: dict, post_snap: dict) -> bool:
@@ -1370,19 +1370,6 @@ class RuntimeTracker:
             ref = self._registered_refs.get(obj_python_id)
             if ref is not None and ref() is obj:  # not a dead object whose id was reused
                 artifact_id = self._artifact_registry.get(obj_python_id)
-        identity_type = _identity_type(obj)
-        if artifact_id is None and name is not None:
-            artifact_id = self._artifact_held_by(name, identity_type)
-        if artifact_id is None:
-            artifact_id = _uid()
-            artifact = Artifact(
-                artifact_id=artifact_id,
-                name=name if name is not None else f"{label}_{artifact_id[:8]}",
-                artifact_type=_infer_artifact_type(obj),
-            )
-        if tracked:  # also when the artifact came by name: a stale entry of a dead object must not stay
-            self._artifact_registry[obj_python_id] = artifact_id
-
         if artifact_path.endswith(".plotly.json"):
             mime_type = "application/vnd.plotly.v1+json"
         elif artifact_path.endswith(".filter.json"):
@@ -1393,6 +1380,19 @@ class RuntimeTracker:
             mime_type = "application/x-pmprov-ui-alias+json"
         else:
             mime_type = "application/vnd.apache.parquet"
+
+        identity_type = _identity_type(obj, mime_type)
+        if artifact_id is None and name is not None and identity_type is not None:
+            artifact_id = self._artifact_held_by(name, identity_type)
+        if artifact_id is None:
+            artifact_id = _uid()
+            artifact = Artifact(
+                artifact_id=artifact_id,
+                name=name if name is not None else f"{label}_{artifact_id[:8]}",
+                artifact_type=_infer_artifact_type(obj),
+            )
+        if tracked:  # also when the artifact came by name: a stale entry of a dead object must not stay
+            self._artifact_registry[obj_python_id] = artifact_id
 
         artifact_state = ArtifactState(
             artifact_state_id=_uid(),
@@ -1410,7 +1410,8 @@ class RuntimeTracker:
             except TypeError:
                 self._registered_refs.pop(obj_python_id, None)
         self._artifact_of[artifact_state.artifact_state_id] = artifact_id
-        self._artifact_types[artifact_id] = identity_type
+        if identity_type is not None:  # a stand-in keeps the kind of the version it stands for
+            self._artifact_types[artifact_id] = identity_type
         self._created[artifact_id] = artifact_state.artifact_state_id
         return {"artifact_obj": artifact, "artifact_state_obj": artifact_state}
 

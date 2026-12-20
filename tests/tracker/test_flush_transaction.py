@@ -1,0 +1,68 @@
+"""On DuckDB a flush is one transaction: stopped half-way, none of its rows are stored."""
+import pytest
+
+import tracker.storage as storage_module
+from tracker.storage import DuckDBSQLiteBackend
+
+duckdb_only = pytest.mark.skipif(storage_module._BACKEND != "duckdb", reason="SQLite commits once per task already")
+
+
+class _Killed(BaseException):
+    """Stands in for the process going away in the middle of a flush."""
+
+
+class _DiesAt:
+    """A connection that stops the task at the first write to *table*."""
+
+    def __init__(self, con, table):
+        self._con, self._table = con, table
+
+    def execute(self, sql, *args):
+        if f"INTO {self._table} " in sql:
+            raise _Killed()
+        return self._con.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._con, name)
+
+
+def _count(storage, table):
+    con = storage._connect()
+    try:
+        return con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    finally:
+        con.close()
+
+
+@duckdb_only
+def test_a_flush_stopped_half_way_stores_none_of_its_rows(tmp_path):
+    storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    connect = storage._connect
+    storage._connect = lambda read_only=False: _DiesAt(connect(read_only), "state_bindings")
+    with storage.queueing_step():
+        storage._queue_rows("analysis_states", [("s1", "h", "b", "step", "", "t")])
+        storage.save_state_artifacts_async("s1", {"a1": "v1"})
+        storage.save_state_bindings_async("s1", {"x": "v1"})
+    storage.settle()
+    storage._connect = connect
+
+    assert (_count(storage, "analysis_states"), _count(storage, "state_artifacts")) == (0, 0)
+
+
+@duckdb_only
+def test_a_statement_that_fails_in_the_transaction_still_gets_the_flush_written(tmp_path):
+    """A row stored already makes the ordered tables' plain INSERT fail, which aborts the transaction."""
+    storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    storage._queue_rows("analysis_states", [("s1", "h", "b", "step", "", "t")])
+    storage.settle()
+    with storage.queueing_step():
+        storage._queue_rows("analysis_states", [("s1", "h", "other", "step", "", "t")])
+        storage.save_state_artifacts_async("s1", {"a1": "v1"})
+    storage.settle()
+
+    assert _count(storage, "state_artifacts") == 1
+    con = storage._connect()
+    try:
+        assert con.execute("SELECT branch_id FROM analysis_states").fetchall() == [("other",)]
+    finally:
+        con.close()

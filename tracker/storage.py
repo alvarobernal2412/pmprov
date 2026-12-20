@@ -679,6 +679,11 @@ class DuckDBSQLiteBackend:
         A step queues its state, its step, its artifact versions and its mapping rows one call at a time; a
         flush in between would store the state without its mapping, which a reader before `settle()` then reads
         through its own rows. Nothing queued inside the block is flushed before the block ends.
+
+        A flush is one transaction (DuckDB: see _flush_rows; SQLite: the writer's task), so a flush stopped
+        half-way stores none of it and one whose commit fails is queued again. When a statement of the flush fails,
+        its rows are written statement by statement instead, and a row that still cannot be written is logged:
+        then the step is stored without that row.
         """
         with self._pending_lock:
             self._steps_open += 1
@@ -739,39 +744,24 @@ class DuckDBSQLiteBackend:
         if not pending and not active:
             return
         con = self._connect()
-        written: list = []  # rows of the repeated tables this flush stores, marked once it is committed
         try:
-            for table, width in self._BULK_TABLES:
-                rows = pending.get(table)
-                if not rows:
-                    continue
-                unique = list({row[:2] if table in ("state_bindings", "state_artifacts") else row[0]:
-                               row for row in rows}.values())  # the last row queued for a key wins
-                step = max(1, 900 // width if table in self._ORDERED_TABLES else len(unique))
-                error, lost = None, set()
-                for start in range(0, len(unique), step):
-                    chunk = unique[start:start + step]
-                    for attempt in (1, 2):  # a chunk that failed goes in once more: a transient error may pass
-                        try:
-                            if attempt == 2 or table not in self._ORDERED_TABLES or \
-                                    not self._insert_new_rows(con, table, width, chunk):
-                                self._insert_rows(con, table, width, chunk)  # logs each row that fails
-                            break
-                        except Exception as e:
-                            if attempt == 2:
-                                error = error or e
-                                lost.update(chunk)
-                if error is not None:  # a state whose mapping rows are lost reads from its own rows: say so
-                    log_storage_error(error, component="_flush_rows", table=table,
-                                      note="rows not written, up to", rows=len(lost))
-                if table in self._REPEATED_TABLES:
-                    written.extend((table, *row) for row in unique if row not in lost)
-            for history_id, state_id in active.items():
+            if _BACKEND == "duckdb":
+                # One transaction, so that a flush stopped half-way (a kill, a crash) stores none of its rows. A
+                # statement that fails aborts it, so the flush is then written again statement by statement, each
+                # one on its own, as before (a failed row is retried, logged, and does not take the others along).
                 try:
-                    con.execute("UPDATE analysis_histories SET active_state_id=? WHERE history_id=?",
-                                _p(state_id, history_id))
-                except Exception as e:
-                    log_storage_error(e, component="_update_history_active_state", history_id=history_id)
+                    con.execute("BEGIN TRANSACTION")
+                    written = self._write_flush(con, pending, active, strict=True)
+                except Exception:
+                    con.execute("ROLLBACK")
+                    written = self._write_flush(con, pending, active, strict=False)
+                except BaseException:
+                    con.execute("ROLLBACK")
+                    raise
+                else:
+                    con.execute("COMMIT")
+            else:  # SQLite: the statements of a task are one transaction already, committed below
+                written = self._write_flush(con, pending, active, strict=False)
             # The real commit, here: on the writer's session connection `commit()` does nothing until the task
             # ends, and a commit that failed there would lose every row this flush took off the queue.
             getattr(con, "_con", con).commit()
@@ -794,6 +784,56 @@ class DuckDBSQLiteBackend:
             con.close()
         with self._pending_lock:
             self._written_rows.update(written)
+
+    def _write_flush(self, con, pending: dict, active: dict, *, strict: bool) -> list:
+        """Write a flush's rows and active states on *con*; return the rows of the repeated tables it stored.
+
+        *strict*: raise at the first statement that fails (inside a DuckDB transaction, which that statement
+        aborts). Otherwise a chunk that fails is written again once, row by row, and what is still not written is
+        logged with its table.
+        """
+        written: list = []
+        for table, width in self._BULK_TABLES:
+            rows = pending.get(table)
+            if not rows:
+                continue
+            unique = list({row[:2] if table in ("state_bindings", "state_artifacts") else row[0]:
+                           row for row in rows}.values())  # the last row queued for a key wins
+            step = max(1, 900 // width if table in self._ORDERED_TABLES else len(unique))
+            error, lost = None, set()
+            for start in range(0, len(unique), step):
+                chunk = unique[start:start + step]
+                if strict:  # the first failure ends the attempt
+                    if table in self._ORDERED_TABLES:
+                        if not self._insert_new_rows(con, table, width, chunk):
+                            raise RuntimeError(f"{table}: a queued row is stored already")
+                    else:
+                        self._insert_rows(con, table, width, chunk)  # raises when a row was not written
+                    continue
+                for attempt in (1, 2):  # a chunk that failed goes in once more: a transient error may pass
+                    try:
+                        if attempt == 2 or table not in self._ORDERED_TABLES or \
+                                not self._insert_new_rows(con, table, width, chunk):
+                            self._insert_rows(con, table, width, chunk)  # logs each row that fails
+                        break
+                    except Exception as e:
+                        if attempt == 2:
+                            error = error or e
+                            lost.update(chunk)
+            if error is not None:  # a state whose mapping rows are lost reads from its own rows: say so
+                log_storage_error(error, component="_flush_rows", table=table,
+                                  note="rows not written, up to", rows=len(lost))
+            if table in self._REPEATED_TABLES:
+                written.extend((table, *row) for row in unique if row not in lost)
+        for history_id, state_id in active.items():
+            try:
+                con.execute("UPDATE analysis_histories SET active_state_id=? WHERE history_id=?",
+                            _p(state_id, history_id))
+            except Exception as e:
+                if strict:
+                    raise
+                log_storage_error(e, component="_update_history_active_state", history_id=history_id)
+        return written
 
     def save_artifact_records_async(self, artifact, artifact_state, history_id) -> None:
         if artifact is not None:

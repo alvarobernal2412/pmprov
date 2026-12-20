@@ -293,3 +293,44 @@ def test_the_root_of_a_clone_holds_the_versions_created_before_its_chain(old, tm
     assert [c["state_id"] for c in chain] == [root] and chain[0]["raw_line"] is None
     # the first copied step has its own artifact (b); the root's version is not taken for it
     assert rt.storage.load_output_artifact_state_id(copied[0]) != held[0]["artifact_state_id"]
+
+
+def _listed_content(rt, state_id):
+    return {a["name"]: list(rt.storage.load_artifact(a["artifact_state_id"])["v"])
+            for a in rt.storage.load_state_artifacts(state_id)}
+
+
+@pytest.mark.parametrize("form", ["0.11", "0.12"])
+def test_the_curated_copy_of_a_purely_old_form_history(form, tmp_path, monkeypatch, request):
+    """No step of the history has mapping rows: the copy reads every state from its stand-ins."""
+    if form == "0.12":
+        old = request.getfixturevalue("old")
+    else:
+        old = record_like_0_11(RuntimeTracker(
+            DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a"), "s1"), monkeypatch)
+    states, _contents = _old_history(old)
+    assert all(old.storage.load_state_artifact_map(s) == {} for s in states)
+
+    _copy_id, root, copied = _copy_of(old, states[-1])
+
+    assert len(copied) == 3  # the chain starts at the last step with an artifact of its own (c's)
+    assert _listed_content(old, root) == {"a": [1, 2], "b": [3, 4, 5]}
+    for state_id in copied:
+        assert _listed_content(old, state_id) == {"a": [1, 2], "b": [3, 4, 5], "c": [6]}
+    assert all(old.storage.load_state_artifact_map(s) for s in copied)  # the copy is in the new form
+
+
+def test_the_curated_copy_leaves_out_a_dangling_stand_in(old, tmp_path):
+    """A stand-in whose target is gone holds no content: the copied state does not list it."""
+    states, contents = _old_history(old)
+    last = states[-1]
+    links_file = tmp_path / "a" / f"{last}.links.ui_alias.json"
+    links = json.loads(links_file.read_text())
+    c = next(a for a, v in contents.items() if list(old.storage.load_artifact(v)["v"]) == [6])
+    links["links"][c] = "gone"
+    links_file.write_text(json.dumps(links), encoding="utf-8")
+
+    _copy_id, _root, copied = _copy_of(old, last)
+
+    assert _listed_content(old, copied[-1]) == {"a": [1, 2], "b": [3, 4, 5]}
+    assert _listed_content(old, copied[-2]) == {"a": [1, 2], "b": [3, 4, 5], "c": [6]}

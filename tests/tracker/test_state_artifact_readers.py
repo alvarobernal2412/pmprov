@@ -221,3 +221,29 @@ def test_lifecycle_keeps_to_the_branch_of_the_state(rt):
     assert line(a1) == line(a2) == [s0, a1, a2]
     assert line(b1) == line(b2) == [s0, b1, b2]
     assert line(s0) == [s0, a1, a2]  # the branch the state is on
+
+
+def test_states_rich_without_artifacts_reads_no_artifact_table(rt, monkeypatch):
+    _frame(rt, "a", [1])
+    _plain(rt)
+    full = rt.storage.load_states_rich(rt._history.history_id)
+    sql, connect = [], rt.storage._connect
+
+    class Spy:
+        def __init__(self, con):
+            self._con = con
+
+        def execute(self, statement, *args):
+            sql.append(statement)
+            return self._con.execute(statement, *args)
+
+        def __getattr__(self, name):
+            return getattr(self._con, name)
+
+    monkeypatch.setattr(rt.storage, "_connect", lambda read_only=False: Spy(connect(read_only)))
+    bare = rt.storage.load_states_rich(rt._history.history_id, with_artifacts=False)
+
+    assert not any("state_artifacts" in s or "artifact_states" in s for s in sql)
+    assert bare == [{**state, "artifact_state_ids": []} for state in full]
+    assert any(state["artifact_state_ids"] for state in full)
+    assert rt.storage.load_states_rich(rt._history.history_id) == full

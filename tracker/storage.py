@@ -1301,13 +1301,16 @@ class DuckDBSQLiteBackend:
                       for r in steps],
         }
 
-    def load_states_rich(self, history_id: str) -> list[dict]:
+    def load_states_rich(self, history_id: str, *, with_artifacts: bool = True) -> list[dict]:
         """
         Return all analysis states for a history with branch names and artifact state IDs.
 
         Each entry contains:
           state_id, timestamp, branch_name, produced_by_step_id,
           derived_from_state_id, artifact_state_ids (list[str])
+
+        With ``with_artifacts=False`` no artifact table is read and every
+        ``artifact_state_ids`` is empty: for a caller that needs the states only.
         """
         con = self._connect(read_only=True)
         try:
@@ -1320,7 +1323,7 @@ class DuckDBSQLiteBackend:
                 ORDER BY s.timestamp
             """, _p(history_id)).fetchall()
 
-            art_rows = self._state_artifact_rows(con, history_id=history_id)
+            art_rows = self._state_artifact_rows(con, history_id=history_id) if with_artifacts else []
         finally:
             con.close()
 

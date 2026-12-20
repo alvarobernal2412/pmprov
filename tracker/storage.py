@@ -448,8 +448,8 @@ class DuckDBSQLiteBackend:
             del self._reading[me]
             con.close()
 
-    def settle(self) -> None:
-        """Block until every write queued so far is stored.
+    def settle(self) -> bool:
+        """Block until every write queued so far is stored. False when it returns with writes still queued.
 
         Waits also for the rows that are written in batches: a flush writes a part of them and queues the next
         flush behind whatever was submitted meanwhile, so waiting for one task of one's own is not enough. Opens
@@ -457,15 +457,16 @@ class DuckDBSQLiteBackend:
 
         Rows queued again by a flush whose commit failed wait for the next flush: `settle` asks for one, once per
         call, so a commit that keeps failing makes it return (the failure is logged) rather than wait forever.
+        It then logs that rows are still queued and returns False; readers do not see them yet.
         """
         if self._executor._closed:  # shut down (interpreter exit): what was queued is drained by the shutdown
-            return
+            return self._nothing_left()
         me = threading.get_ident()
         if (_BACKEND == "duckdb" and me in self._reading) or me == self._executor._thread.ident:
             # the writer needs the lock this block holds, or is the caller itself: waiting would never end
             log_storage_error(RuntimeError("settle() inside reading() or on the writer thread"),
                               component="settle", note="returned without waiting")
-            return
+            return False
         retried = False
         while True:
             # Read before waiting: a flush clears the flag when it starts, not when it has stored its rows, so a
@@ -486,7 +487,7 @@ class DuckDBSQLiteBackend:
                         raise
                 done = self._executor.submit(_nothing)
             except RuntimeError:  # shut down meanwhile
-                return
+                return self._nothing_left()
             while True:
                 try:
                     done.result(timeout=1.0)
@@ -495,9 +496,18 @@ class DuckDBSQLiteBackend:
                     if not self._executor.alive():  # nothing will ever store what is queued
                         log_storage_error(RuntimeError("the storage writer thread has stopped"),
                                           component="settle", note="queued writes are not stored")
-                        return
+                        return False
             if not queued:
-                return
+                return self._nothing_left()
+
+    def _nothing_left(self) -> bool:
+        """True unless rows are queued with no flush to write them (their commit failed); then says so, once."""
+        with self._pending_lock:
+            left = bool(self._pending_rows or self._pending_active) and not self._flush_queued
+        if left:
+            log_storage_error(RuntimeError("writes are still queued: their commit failed"), component="settle",
+                              note="returned before they were stored")
+        return not left
 
     # ------------------------------------------------------------------
     # Writer sessions

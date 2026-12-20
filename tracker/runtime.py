@@ -1069,11 +1069,12 @@ class RuntimeTracker:
             next step. Ignored if that step doesn't diverge from anything.
         """
         settle = getattr(self.storage, "settle", None)
-        if settle is not None:  # a state recorded a moment ago may still be queued
-            settle()
+        # a state recorded a moment ago may still be queued; False: some writes could not be stored yet
+        settled = settle() if settle is not None else None
         branch_id = self.storage.load_state_branch_id(state_id)
         if branch_id is None:
-            raise ValueError(f"checkout: unknown state_id {state_id!r}")
+            queued = " (writes are still queued: the storage could not store them yet)" if settled is False else ""
+            raise ValueError(f"checkout: unknown state_id {state_id!r}{queued}")
         branch_row = self.storage.load_branch(branch_id)
         self._branch = AnalysisBranch(
             branch_id=branch_row["branch_id"],

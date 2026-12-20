@@ -153,3 +153,31 @@ def test_a_shutdown_just_before_settle_asks_again_does_not_raise(tmp_path, monke
     monkeypatch.setattr(storage._executor, "submit", shut_down)  # shut down after settle looked
     storage.settle()
     assert storage._flush_queued is False
+
+
+def test_settle_says_whether_what_was_queued_is_stored(tmp_path, monkeypatch):
+    storage, failing = _storage(tmp_path, monkeypatch)
+    storage._queue_rows("state_bindings", _bindings(10))
+    assert storage.settle() is True
+    failing[0] = True
+    storage._queue_rows("state_bindings", [("t", "x", "v")])
+    assert storage.settle() is False
+    failing[0] = False
+    assert storage.settle() is True
+
+
+def test_checkout_of_a_state_whose_writes_are_still_queued_says_so(tmp_path, monkeypatch):
+    import pandas as pd
+    import pytest
+
+    from tracker import RuntimeTracker
+
+    storage, failing = _storage(tmp_path, monkeypatch)
+    rt = RuntimeTracker(storage, "s1")
+    storage.settle()
+    failing[0] = True
+    rt.trace_step(func=lambda: pd.DataFrame({"v": [1]}), func_name="make_a", raw_line="a = make_a()",
+                  args=[], kwargs={}, targets=["a"])
+    with pytest.raises(ValueError, match="unknown state_id .*still queued"):
+        rt.checkout(rt._current_state_id)
+    failing[0] = False

@@ -221,3 +221,63 @@ def test_a_rollback_that_fails_ends_the_writers_session(tmp_path, monkeypatch):
     assert connection is not flushed_on[0] and connection is sessions[-1]
     assert storage.settle() is True
     assert _count(storage, "state_bindings") == 10
+
+
+def _settle_result(storage, seconds=20):
+    """(whether `settle` returned within *seconds*, what it returned)."""
+    out = []
+    thread = threading.Thread(target=lambda: out.append(storage.settle()), daemon=True)
+    thread.start()
+    thread.join(seconds)
+    return not thread.is_alive(), (out or [None])[0]
+
+
+def _no_connection(storage, monkeypatch, times):
+    """The writer cannot open its connection the next *times* times (another process holds the file)."""
+    begin, left = storage._begin_session, [times]
+
+    def begin_session():
+        if left[0]:
+            left[0] -= 1
+            raise RuntimeError("the database file is used by another process")
+        begin()
+
+    monkeypatch.setattr(storage, "_begin_session", begin_session)
+    return left
+
+
+def test_rows_whose_flush_got_no_connection_stay_queued_and_settle_stores_them(tmp_path, monkeypatch):
+    import tracker.storage as storage_module
+
+    storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    logged, log = [], storage_module.log_storage_error
+    monkeypatch.setattr(storage_module, "log_storage_error",
+                        lambda e, **ctx: logged.append(ctx.get("component")) or log(e, **ctx))
+    left = _no_connection(storage, monkeypatch, times=1)
+    storage._queue_rows("state_bindings", _bindings(1))
+
+    assert _settle_result(storage) == (True, True)
+    assert left == [0] and "_writer_main" in logged
+    assert _count(storage, "state_bindings") == 1
+
+
+def test_settle_returns_while_there_is_no_connection_and_a_later_row_stores_both(tmp_path, monkeypatch):
+    storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    _no_connection(storage, monkeypatch, times=2)  # the flush, then the one `settle` asks for
+    storage._queue_rows("state_bindings", _bindings(1))
+    assert _settle_result(storage) == (True, False)
+
+    storage._queue_rows("state_bindings", [("t", "x", "v")])
+    assert _settle_result(storage) == (True, True)
+    assert _count(storage, "state_bindings") == 2
+
+
+def test_rows_whose_flush_got_no_connection_are_stored_by_the_shutdown(tmp_path, monkeypatch):
+    storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    left = _no_connection(storage, monkeypatch, times=1)
+    storage._queue_rows("state_bindings", _bindings(1))
+    storage._executor.submit(_count, storage, "state_bindings").result(20)  # the flush has been dropped by now
+    assert left == [0]
+
+    storage._executor.shutdown(wait=True)
+    assert _count(storage, "state_bindings") == 1

@@ -211,8 +211,8 @@ def _writer_main(tasks: "queue.SimpleQueue", backend_ref) -> None:
         try:
             backend._begin_session()
         except BaseException as exc:
-            if item[0].set_running_or_notify_cancel():
-                item[0].set_exception(exc)
+            backend._not_run(item, exc)
+            del backend
             continue
         began = time.monotonic()
         try:
@@ -529,6 +529,19 @@ class DuckDBSQLiteBackend:
         self._session_con = con
         self._session_thread = threading.get_ident()
         self._session_spoiled = False
+
+    def _not_run(self, item, exc: BaseException) -> None:
+        """The writer could not open a connection for the task *item* (another process holds the file, say): it
+        does not run. Logged; its future gets the error. A flush leaves its rows queued and the flag cleared, so
+        the next row queued, `settle` or the shutdown asks for another flush."""
+        future, function = item[0], item[1]
+        log_storage_error(exc, component="_writer_main", note="no connection: the task did not run",
+                          task=getattr(function, "__name__", repr(function)))
+        if function == self._flush_rows:
+            with self._pending_lock:
+                self._flush_queued = False
+        if future.set_running_or_notify_cancel():
+            future.set_exception(exc)
 
     def _after_task(self, succeeded: bool) -> None:
         """SQLite keeps a transaction open until told otherwise; each task keeps its own all-or-nothing outcome."""

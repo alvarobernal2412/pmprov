@@ -2,6 +2,8 @@
 
 An artifact a step did not touch keeps its version id from state to state.
 """
+import logging
+
 import pandas as pd
 import pytest
 
@@ -183,3 +185,41 @@ def test_a_version_created_through_another_name_is_listed(nb):
 
     assert after != before
     assert after == rt._real_version.get(rt._bindings["df"], rt._bindings["df"])
+
+
+def _resumed_without_refs(rt, tmp_path, monkeypatch):
+    """A resume whose artifact lookups failed (logged only): the bindings come back without their artifacts."""
+    _settle(rt)
+    storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    real = storage.load_artifact_refs
+
+    def broken(ids):
+        raise RuntimeError("the database is busy")
+
+    monkeypatch.setattr(storage, "load_artifact_refs", broken)
+    again = RuntimeTracker.resume(storage=storage, history_id=rt._history.history_id, session_id="s2")
+    monkeypatch.setattr(storage, "load_artifact_refs", real)
+    return again
+
+
+def test_a_binding_whose_artifact_was_not_loaded_is_still_mapped(rt, tmp_path, monkeypatch):
+    _frame(rt, "a", [1, 2])
+    artifact = _artifact_of(rt, "a")
+    again = _resumed_without_refs(rt, tmp_path, monkeypatch)
+    assert again._artifact_of == {}
+
+    state = _plain(again)
+
+    assert artifact in _mapping(again, state)
+
+
+def test_a_binding_that_cannot_be_mapped_is_warned_about_once(rt, tmp_path, monkeypatch, caplog):
+    _frame(rt, "a", [1, 2])
+    _settle(rt)
+    rt._bindings["ghost"] = "no-such-version"
+    with caplog.at_level(logging.WARNING, logger="pmprov"):
+        _plain(rt, 1)
+        _plain(rt, 2)
+
+    warned = [r.getMessage() for r in caplog.records if "ghost" in r.getMessage()]
+    assert len(warned) == 1

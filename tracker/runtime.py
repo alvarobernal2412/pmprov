@@ -386,6 +386,9 @@ class RuntimeTracker:
         self._real_version: dict[str, str] = {}
         # artifact id -> its type and storage kind ("other/pickle"), kept with _artifact_of
         self._artifact_types: dict[str, str] = {}
+        # versions bound to a name whose artifact could not be found, and the names warned about (_state_mapping)
+        self._unresolved: set[str] = set()
+        self._unmapped_names: set[str] = set()
         # artifact id -> version created by the step being recorded (any path)
         self._created: dict[str, str] = {}
         # generated labels of no-target outputs, bound only at the state of their own step
@@ -610,6 +613,8 @@ class RuntimeTracker:
         self._artifact_of = {}
         self._real_version = {}
         self._artifact_types = {}
+        self._unresolved = set()
+        self._unmapped_names = set()
         self._created = {}
         self._transient_labels = set()
         self._bindings = {}
@@ -1474,15 +1479,41 @@ class RuntimeTracker:
         self._mark_generated_labels()
 
     def _state_mapping(self) -> dict[str, str]:
-        """artifact id -> the version that holds its content, for every binding plus what this step created."""
+        """artifact id -> the version that holds its content, for every binding plus what this step created.
+
+        A binding whose artifact is not known (its lookup failed at resume or checkout) is looked up again; one
+        that still has none (a version that is not stored, a broken stand-in) is left out, with a warning once
+        per name."""
+        self._look_up_artifacts()
         mapping: dict[str, str] = {}
-        for version in self._bindings.values():
+        for name, version in self._bindings.items():
             artifact_id = self._artifact_of.get(version)
             if artifact_id is not None:
                 mapping[artifact_id] = self._real_version.get(version, version)
+            elif name not in self._unmapped_names:
+                self._unmapped_names.add(name)
+                log_trace_warning("variable not listed in the state: its artifact is unknown",
+                                  component="runtime.state_mapping", name=name, artifact_state_id=version)
         for artifact_id, version in self._created.items():
             mapping[artifact_id] = self._real_version.get(version, version)
         return mapping
+
+    def _look_up_artifacts(self) -> None:
+        """Find the artifact of each bound version that has none yet (once per version that is not found)."""
+        missing = sorted({v for v in self._bindings.values()
+                          if v not in self._artifact_of and v not in self._unresolved})
+        if not missing:
+            return
+        try:
+            refs = self.storage.load_artifact_refs(missing)
+        except Exception as e:
+            log_trace_warning("artifact references could not be loaded", step="state_mapping", error=e)
+            return
+        for version, ref in refs.items():
+            self._artifact_of[version] = ref["artifact_id"]
+            if ref["real_artifact_state_id"] != version:
+                self._real_version[version] = ref["real_artifact_state_id"]
+        self._unresolved.update(v for v in missing if v not in refs)
 
     def _make_param_value(self, param_id: str, step_id: str, value: Any):
         """Map a runtime Python value to the appropriate ParameterValue subclass."""

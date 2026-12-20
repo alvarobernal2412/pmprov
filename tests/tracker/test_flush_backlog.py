@@ -371,3 +371,34 @@ def test_a_flush_submitted_while_the_storage_shuts_down_is_not_lost(tmp_path):
     storage._executor._thread.join(20)
 
     assert _count(storage, "state_bindings") == 1
+
+
+def _notes(monkeypatch):
+    """The notes of the storage errors logged from here on."""
+    notes, log = [], storage_module.log_storage_error
+    monkeypatch.setattr(storage_module, "log_storage_error",
+                        lambda e, **ctx: notes.append(ctx.get("note")) or log(e, **ctx))
+    return notes
+
+
+def test_a_flush_that_fails_after_the_shutdown_began_gets_a_second_attempt(tmp_path, monkeypatch):
+    storage, state = _held_commit(tmp_path, monkeypatch)
+    storage._executor.shutdown(wait=False)  # while the flush is committing: nothing else is queued
+    state["go"].set()
+    storage._executor._thread.join(20)
+
+    assert _count(storage, "state_bindings") == 1
+
+
+def test_a_flush_not_stored_at_shutdown_does_not_say_it_is_queued_again(tmp_path, monkeypatch):
+    storage, state = _held_commit(tmp_path, monkeypatch)
+    state["fail"] = 1  # the second attempt fails as well
+    notes = _notes(monkeypatch)
+    storage._executor.shutdown(wait=False)
+    state["go"].set()
+    storage._executor._thread.join(20)
+
+    flush_notes = [n for n in notes if n and "flush" in n]
+    assert len(flush_notes) == 2
+    assert "queued again" in flush_notes[0] and "queued again" not in flush_notes[1]
+    assert _count(storage, "state_bindings") == 0

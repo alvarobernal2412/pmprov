@@ -811,10 +811,13 @@ class DuckDBSQLiteBackend:
     _FLUSH_ROWS = 4000
 
     def _flush_rows(self) -> None:
-        failed: list = []  # (rows, active states) not committed: queued again, in front, when this flush ends
+        # (rows, active states) not committed in their last attempt, after the shutdown: queued again, in front,
+        # when this flush ends, where nothing writes them any more
+        failed: list = []
         try:
             while True:
                 with self._pending_lock:
+                    last = self._executor._closed  # taken after the shutdown: these rows get no other attempt
                     pending = self._take_rows()
                     active, self._pending_active = self._pending_active, {}
                     # With rows left the flag stays set: this flush submits the next one once its own rows are
@@ -822,15 +825,19 @@ class DuckDBSQLiteBackend:
                     # fails, and so on.
                     more = bool(self._pending_rows)
                     self._flush_queued = more
-                stored = False
+                stored, again = False, False
                 try:
-                    stored = (not pending and not active) or self._commit_flush(pending, active)
-                finally:
-                    if not stored:  # not committed, or stopped by a BaseException: queued again at the end
+                    stored = (not pending and not active) or self._commit_flush(pending, active, last=last)
+                finally:  # not committed, or stopped by a BaseException
+                    if not stored and last:
                         failed.append((pending, active))
-                    if more and not stored:
-                        with self._pending_lock:
-                            self._flush_queued = False
+                        if more:
+                            with self._pending_lock:
+                                self._flush_queued = False
+                    elif not stored:
+                        again = self._queue_again(pending, active, more)
+                if again:  # shut down while they were written: they get the attempt rows queued before it get
+                    continue
                 if not more:
                     return
                 if not self._executor._closed:
@@ -850,8 +857,24 @@ class DuckDBSQLiteBackend:
                     for history_id, state_id in active.items():
                         self._pending_active.setdefault(history_id, state_id)
 
-    def _commit_flush(self, pending: dict, active: dict) -> bool:
-        """Write one flush's rows and commit them. False when they were not (logged): the caller queues them again."""
+    def _queue_again(self, pending: dict, active: dict, release: bool) -> bool:
+        """Queue a flush's rows again, in front, as one whole; *release*: clear the flag this flush held.
+
+        True when the storage was shut down meanwhile: the shutdown's last flush did not see these rows, so the
+        caller writes them now. Under the executor's lock, so that a shutdown sees them or happened before.
+        """
+        with self._executor._lock, self._pending_lock:
+            if pending:
+                self._pending_rows.insert(0, (pending, True))
+            for history_id, state_id in active.items():
+                self._pending_active.setdefault(history_id, state_id)
+            if release:
+                self._flush_queued = False
+            return self._executor._closed
+
+    def _commit_flush(self, pending: dict, active: dict, *, last: bool = False) -> bool:
+        """Write one flush's rows and commit them. False when they were not (logged): the caller queues them again.
+        *last*: the storage is shut down, so these rows get no other attempt."""
         con = self._connect()
         in_transaction = False
         try:
@@ -882,8 +905,9 @@ class DuckDBSQLiteBackend:
                 self._roll_back(con)
             # Queued again, in front, as one whole: the next flush (the next row queued, or `settle`) writes them.
             # Nothing is submitted for them (see _flush_rows), so a commit that keeps failing does not spin.
-            log_storage_error(e, component="_flush_rows", note="the flush was not committed; its rows are queued again",
-                              rows=sum(len(r) for r in pending.values()))
+            note = ("the flush was not committed and the storage is shut down; its rows are not stored" if last
+                    else "the flush was not committed; its rows are queued again")
+            log_storage_error(e, component="_flush_rows", note=note, rows=sum(len(r) for r in pending.values()))
             if not isinstance(e, Exception):  # stopped (a kill, an interrupt): stop the task too, as before
                 raise
             return False

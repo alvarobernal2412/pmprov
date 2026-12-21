@@ -242,6 +242,19 @@ def _writer_main(tasks: "queue.SimpleQueue", backend_ref) -> None:
             time.sleep(0.0005)
 
 
+class _Unawaited:
+    """A write whose caller does not wait for it (`save_branch_async` and the like), as the writer's task. Nobody
+    reads its future, so when the writer gets no connection for it the backend keeps it for the next flush
+    (see `_not_run`) rather than drop it."""
+
+    def __init__(self, function) -> None:
+        self.function = function
+        self.__name__ = getattr(function, "__name__", repr(function))
+
+    def __call__(self, *args, **kwargs):
+        return self.function(*args, **kwargs)
+
+
 class _WriteExecutor:
     """The part of `ThreadPoolExecutor` the callers use (`submit`), over the single writer thread."""
 
@@ -278,7 +291,7 @@ class _WriteExecutor:
                 backend = self._backend()
                 if backend is not None:  # rows queued again after a failed commit, with no flush queued: a last one
                     with backend._pending_lock:
-                        last = bool(backend._pending_rows or backend._pending_active) and not backend._flush_queued
+                        last = backend._backlog() and not backend._flush_queued
                         backend._flush_queued = backend._flush_queued or last
                     if last:
                         self._tasks.put((Future(), backend._flush_rows, (), {}))
@@ -390,6 +403,8 @@ class DuckDBSQLiteBackend:
         self._flush_queued = False
         # The active state last asked for per history, waiting to be written with those rows.
         self._pending_active: dict[str, str] = {}
+        # Unawaited writes (function, args, kwargs) the writer got no connection for; the next flush runs them.
+        self._kept_writes: list[tuple] = []
         # Rows of the operation tables that are stored already: every step names its operation again.
         self._written_rows: set[tuple] = set()
         # Single writer thread serialises all writes to the same DB file; consecutive tasks share one connection.
@@ -505,7 +520,7 @@ class DuckDBSQLiteBackend:
                 continue
             # Decided after waiting, so that it also sees the rows of a flush that was running when settle began.
             with self._pending_lock:
-                retry = bool(self._pending_rows or self._pending_active) and not self._flush_queued and not retried
+                retry = self._backlog() and not self._flush_queued and not retried
                 if retry:  # rows of a flush that failed to commit, queued again with no flush to write them
                     self._flush_queued = retried = True
             if not retry:
@@ -517,12 +532,17 @@ class DuckDBSQLiteBackend:
                     self._flush_queued = False
                 return self._nothing_left()
 
+    def _backlog(self) -> bool:
+        """Whether anything waits for a flush: rows, an active state, or a kept write. Called with _pending_lock held."""
+        return bool(self._pending_rows or self._pending_active or self._kept_writes)
+
     def _nothing_left(self) -> bool:
         """True unless rows are queued with no flush to write them (their commit failed); then says so, once."""
         with self._pending_lock:
-            left = bool(self._pending_rows or self._pending_active) and not self._flush_queued
+            left = self._backlog() and not self._flush_queued
         if left:
-            log_storage_error(RuntimeError("writes are still queued: their commit failed"), component="settle",
+            log_storage_error(RuntimeError("writes are still queued: their commit failed, or the writer got no connection"),
+                              component="settle",
                               note="returned before they were stored")
         return not left
 
@@ -550,11 +570,18 @@ class DuckDBSQLiteBackend:
         does not run. Logged; its future gets the error. A flush leaves its rows queued and the flag cleared, so
         the next row queued, `settle` or the shutdown asks for another flush."""
         future, function = item[0], item[1]
-        log_storage_error(exc, component="_writer_main", note="no connection: the task did not run",
+        # After the shutdown no flush follows that could run a kept write (this task was queued before it).
+        kept = isinstance(function, _Unawaited) and not self._executor._closed
+        log_storage_error(exc, component="_writer_main",
+                          note="no connection: the write is kept for the next flush" if kept
+                          else "no connection: the task did not run",
                           task=getattr(function, "__name__", repr(function)))
         if function == self._flush_rows:
             with self._pending_lock:
                 self._flush_queued = False
+        elif kept:  # nobody waits for it: the next row queued, `settle` or the shutdown asks for the flush that runs it
+            with self._pending_lock:
+                self._kept_writes.append((function.function, item[2], item[3]))
         if future.set_running_or_notify_cancel():
             future.set_exception(exc)
 
@@ -688,10 +715,10 @@ class DuckDBSQLiteBackend:
     # ------------------------------------------------------------------
 
     def save_history_async(self, history) -> None:
-        self._executor.submit(self._write_history, history)
+        self._executor.submit(_Unawaited(self._write_history), history)
 
     def save_branch_async(self, branch) -> None:
-        self._executor.submit(self._write_branch, branch)
+        self._executor.submit(_Unawaited(self._write_branch), branch)
 
     def save_state_async(self, state) -> None:
         self._queue_rows("analysis_states", [(
@@ -711,10 +738,10 @@ class DuckDBSQLiteBackend:
                                          getattr(op, "step_category_id", None))])
 
     def save_agent_async(self, agent, history_id) -> None:
-        self._executor.submit(self._write_agent, agent, history_id)
+        self._executor.submit(_Unawaited(self._write_agent), agent, history_id)
 
     def save_env_async(self, env, history_id) -> None:
-        self._executor.submit(self._write_env, env, history_id)
+        self._executor.submit(_Unawaited(self._write_env), env, history_id)
 
     def save_param_values_async(self, pvs: list) -> None:
         self._queue_rows("parameter_values", [
@@ -838,6 +865,7 @@ class DuckDBSQLiteBackend:
                     with self._pending_lock:  # the rest stays queued (logged), with no flush to write it
                         self._flush_queued = False
                     return
+                self._run_kept_writes()
                 with self._pending_lock:
                     last = self._executor._closed  # taken after the shutdown: these rows get no other attempt
                     pending = self._take_rows()
@@ -878,6 +906,18 @@ class DuckDBSQLiteBackend:
                 for _, active in failed:
                     for history_id, state_id in active.items():
                         self._pending_active.setdefault(history_id, state_id)
+
+    def _run_kept_writes(self) -> None:
+        """Run the unawaited writes the writer had no connection for (see `_not_run`), in the order they were
+        submitted. This task has a connection, so one that fails now fails as it would have at first: logged by
+        the write itself and not kept again."""
+        with self._pending_lock:
+            kept, self._kept_writes = self._kept_writes, []
+        for function, args, kwargs in kept:
+            try:
+                function(*args, **kwargs)
+            except Exception:
+                pass
 
     def _new_session_connection(self) -> bool:
         """Replace the session's connection, whose rollback failed, for a flush that goes on writing (the drain

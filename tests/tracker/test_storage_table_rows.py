@@ -55,9 +55,15 @@ def test_rows_written_as_a_table_are_the_rows_written_one_by_one(tmp_path):
 def test_a_batch_is_written_with_one_statement(tmp_path, monkeypatch):
     calls = []
     table = DuckDBSQLiteBackend._insert_table
-    monkeypatch.setattr(DuckDBSQLiteBackend, "_insert_table",
-                        staticmethod(lambda con, name, width, rows: calls.append((name, len(rows))) or table(con, name, width, rows)))
     storage = DuckDBSQLiteBackend(db_path=tmp_path / "p.db", artifact_dir=tmp_path / "a")
+    writer = storage._executor._thread
+
+    def counted(con, name, width, rows):
+        if threading.current_thread() is writer:  # not the writer of an earlier test's storage, still draining
+            calls.append((name, len(rows)))
+        return table(con, name, width, rows)
+
+    monkeypatch.setattr(DuckDBSQLiteBackend, "_insert_table", staticmethod(counted))
     gate = threading.Event()
     storage._executor.submit(gate.wait)
     storage._queue_rows("artifact_states", [ROWS["artifact_states"](i) for i in range(300)])
@@ -119,6 +125,8 @@ def test_settle_does_not_return_while_the_last_flush_is_writing(tmp_path, monkey
     calls, insert = [], DuckDBSQLiteBackend._insert_rows
 
     def blocking_insert(con, table, width, rows):
+        if threading.current_thread() is not storage._executor._thread:  # an earlier test's storage, still draining
+            return insert(con, table, width, rows)
         calls.append(len(rows))
         if len(calls) == 2:  # the second, last flush
             second_flush_writing.set()

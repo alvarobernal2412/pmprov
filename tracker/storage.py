@@ -2273,19 +2273,24 @@ class DuckDBSQLiteBackend:
     def _line_of(con, state_id: str) -> set[str]:
         """The states of *state_id*'s line: its ancestors, itself and what follows it on its own branch.
 
-        Two branches can version one artifact (both rebind a name); each lists its own versions only."""
+        Two branches can version one artifact (both rebind a name); each lists its own versions only. Reads the
+        ancestors and the states of the branch, not the whole history."""
+        line = {row[0] for row in con.execute("""
+            WITH RECURSIVE up(state_id, parent) AS (
+                SELECT state_id, derived_from_state_id FROM analysis_states WHERE state_id = ?
+                UNION
+                SELECT s.state_id, s.derived_from_state_id FROM analysis_states s JOIN up ON s.state_id = up.parent
+            )
+            SELECT state_id FROM up
+        """, _p(state_id)).fetchall()}  # ancestors, across branches (UNION: a loop in the data ends)
+        line.add(state_id)
         rows = con.execute(
-            "SELECT state_id, branch_id, derived_from_state_id FROM analysis_states WHERE history_id = "
-            "(SELECT history_id FROM analysis_states WHERE state_id = ?)", _p(state_id)).fetchall()
-        branch_of = {r[0]: r[1] for r in rows}
-        parent_of = {r[0]: r[2] for r in rows}
-        line, state = set(), state_id
-        while state and state not in line:  # ancestors, across branches
-            line.add(state)
-            state = parent_of.get(state)
+            "SELECT s.state_id, s.derived_from_state_id FROM analysis_states s "
+            "JOIN analysis_states me ON me.state_id = ? AND s.history_id = me.history_id AND s.branch_id = me.branch_id",
+            _p(state_id)).fetchall()
         children: dict[str, list[str]] = {}
-        for child, parent in parent_of.items():
-            if parent and branch_of[child] == branch_of.get(state_id):
+        for child, parent in rows:
+            if parent:
                 children.setdefault(parent, []).append(child)
         todo = [state_id]
         while todo:  # descendants on the same branch

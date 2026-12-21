@@ -223,6 +223,91 @@ def test_lifecycle_keeps_to_the_branch_of_the_state(rt):
     assert line(s0) == [s0, a1, a2]  # the branch the state is on
 
 
+def _line_of_whole_history(con, state_id):
+    """The line as it was worked out from every state of the history (the rule `_line_of` must keep)."""
+    rows = con.execute(
+        "SELECT state_id, branch_id, derived_from_state_id FROM analysis_states WHERE history_id = "
+        "(SELECT history_id FROM analysis_states WHERE state_id = ?)", [state_id]).fetchall()
+    branch_of = {r[0]: r[1] for r in rows}
+    parent_of = {r[0]: r[2] for r in rows}
+    line, state = set(), state_id
+    while state and state not in line:
+        line.add(state)
+        state = parent_of.get(state)
+    children = {}
+    for child, parent in parent_of.items():
+        if parent and branch_of[child] == branch_of.get(state_id):
+            children.setdefault(parent, []).append(child)
+    todo = [state_id]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            if child not in line:
+                line.add(child)
+                todo.append(child)
+    return line
+
+
+def test_the_line_of_a_state_is_the_same_as_worked_out_from_the_whole_history(rt):
+    """Branches off branches, and a branch continued after another one left it."""
+    def make(n):
+        rt.trace_step(func=lambda v: pd.DataFrame({"v": [v]}), func_name="make_x", raw_line="x = make_x(n)",
+                      args=[n], kwargs={}, targets=["x"])
+        rt.storage.settle()
+        return rt._current_state_id
+
+    s0 = make(0)
+    a1, a2 = make(1), make(2)
+    rt.checkout(a1)
+    b1, b2 = make(10), make(11)
+    rt.checkout(b1)
+    c1 = make(20)
+    rt.checkout(s0)
+    d1 = make(30)
+    states = [s0, a1, a2, b1, b2, c1, d1]
+
+    con = rt.storage._connect(read_only=True)
+    try:
+        everything = [r[0] for r in con.execute("SELECT state_id FROM analysis_states").fetchall()]
+        assert set(states) <= set(everything)
+        for state in everything:
+            assert rt.storage._line_of(con, state) == _line_of_whole_history(con, state), state
+        assert rt.storage._line_of(con, c1) >= {s0, a1, b1, c1} and not rt.storage._line_of(con, c1) & {a2, b2, d1}
+        assert rt.storage._line_of(con, "no such state") == {"no such state"}
+    finally:
+        con.close()
+
+
+def test_the_line_of_a_state_does_not_read_the_whole_history(rt):
+    def make(n):
+        rt.trace_step(func=lambda v: pd.DataFrame({"v": [v]}), func_name="make_x", raw_line="x = make_x(n)",
+                      args=[n], kwargs={}, targets=["x"])
+        rt.storage.settle()
+        return rt._current_state_id
+
+    s0 = make(0)
+    for n in range(1, 6):
+        make(n)
+    rt.checkout(s0)
+    b1 = make(10)
+
+    fetched, con = [], rt.storage._connect(read_only=True)
+
+    class Spy:
+        def execute(self, sql, *args):
+            result = con.execute(sql, *args)
+            rows = result.fetchall()
+            fetched.append(len(rows))
+            return type("Rows", (), {"fetchall": staticmethod(lambda: rows)})()
+
+    try:
+        total = con.execute("SELECT COUNT(*) FROM analysis_states").fetchone()[0]
+        line = rt.storage._line_of(Spy(), b1)
+    finally:
+        con.close()
+    assert b1 in line and s0 in line
+    assert total >= 8 and max(fetched) < total - 3  # the five states of the other branch are never fetched
+
+
 def test_states_rich_without_artifacts_reads_no_artifact_table(rt, monkeypatch):
     _frame(rt, "a", [1])
     _plain(rt)

@@ -150,12 +150,46 @@ def test_a_shutdown_just_before_settle_asks_again_does_not_raise(tmp_path, monke
     storage._queue_rows("state_bindings", _bindings(10))
     assert _settles(storage)  # the rows are queued again, with no flush to write them
 
+    submit, refused = storage._executor.submit, []
+
     def shut_down(function, /, *args, **kwargs):
-        raise RuntimeError("cannot schedule new futures after shutdown")
+        if function == storage._flush_rows:  # the flush settle asks for again, not the task it waits for first
+            refused.append(1)
+            raise RuntimeError("cannot schedule new futures after shutdown")
+        return submit(function, *args, **kwargs)
 
     monkeypatch.setattr(storage._executor, "submit", shut_down)  # shut down after settle looked
-    storage.settle()
-    assert storage._flush_queued is False
+    assert storage.settle() is False
+    assert refused == [1] and storage._flush_queued is False
+
+
+def test_settle_waits_for_a_flush_another_thread_asked_for_while_it_waited(tmp_path, monkeypatch):
+    """Rows queued again after a failed commit, then a row from another thread while settle waits: settle does not
+    return before the flush that thread asked for has written them all."""
+    storage, failing = _storage(tmp_path, monkeypatch)
+    failing[0] = True
+    storage._queue_rows("state_bindings", _bindings(10))
+    assert _settle_result(storage) == (True, False)  # queued again, with no flush to write them
+    failing[0] = False
+
+    hold, flush = threading.Event(), storage._flush_rows
+    monkeypatch.setattr(storage, "_flush_rows", lambda: (hold.wait(30), flush())[1])
+    gate, out = threading.Event(), []
+    try:
+        storage._executor.submit(gate.wait, 30)  # the writer is held
+        thread = threading.Thread(target=lambda: out.append(storage.settle()), daemon=True)
+        thread.start()
+        time.sleep(0.5)  # settle has looked at the flag and waits behind the gate
+        storage._queue_rows("state_bindings", [("t", "x", "v")])  # a flush behind settle's task
+        gate.set()
+        thread.join(2)
+        assert thread.is_alive() and out == [], "settle returned with rows still queued"
+    finally:
+        gate.set()
+        hold.set()
+    thread.join(20)
+    assert out == [True]
+    assert _count(storage, "state_bindings") == 11
 
 
 def test_settle_says_whether_what_was_queued_is_stored(tmp_path, monkeypatch):

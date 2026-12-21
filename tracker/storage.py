@@ -520,9 +520,14 @@ class DuckDBSQLiteBackend:
                 continue
             # Decided after waiting, so that it also sees the rows of a flush that was running when settle began.
             with self._pending_lock:
-                retry = self._backlog() and not self._flush_queued and not retried
+                # A flush another thread asked for while this one waited: it is behind the task waited for, and it
+                # writes what is queued (the rows of a failed commit among them), so it is waited for as well.
+                behind = self._flush_queued
+                retry = self._backlog() and not behind and not retried
                 if retry:  # rows of a flush that failed to commit, queued again with no flush to write them
                     self._flush_queued = retried = True
+            if behind:
+                continue
             if not retry:
                 return self._nothing_left()
             try:

@@ -455,8 +455,11 @@ class DuckDBSQLiteBackend:
             del self._reading[me]
             con.close()
 
-    def settle(self) -> bool:
+    def settle(self, timeout: Optional[float] = None) -> bool:
         """Block until every write queued so far is stored. False when it returns with writes still queued.
+
+        *timeout* (seconds): wait no longer than that. False when the time is up before the writer has answered;
+        the writes stay queued and are stored as before, and nothing is logged.
 
         Waits also for the rows that are written in batches: a flush writes a part of them and queues the next
         flush behind whatever was submitted meanwhile, so waiting for one task of one's own is not enough. Opens
@@ -475,6 +478,7 @@ class DuckDBSQLiteBackend:
                               component="settle", note="returned without waiting")
             return False
         retried = False
+        deadline = None if timeout is None else time.monotonic() + max(timeout, 0.0)
         while True:
             # Read before waiting: a flush clears the flag when it starts, not when it has stored its rows, so a
             # flag read afterwards cannot tell that the last flush is still writing. With none queued, the one
@@ -486,10 +490,13 @@ class DuckDBSQLiteBackend:
             except RuntimeError:  # shut down meanwhile
                 return self._nothing_left()
             while True:
+                wait = 1.0 if deadline is None else min(1.0, max(deadline - time.monotonic(), 0.0))
                 try:
-                    done.result(timeout=1.0)
+                    done.result(timeout=wait)
                     break
                 except TimeoutError:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return False
                     if not self._executor.alive():  # nothing will ever store what is queued
                         log_storage_error(RuntimeError("the storage writer thread has stopped"),
                                           component="settle", note="queued writes are not stored")
